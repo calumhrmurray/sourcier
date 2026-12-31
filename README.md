@@ -1,29 +1,17 @@
-# sourcier
+![sourcier — PSF-matched source detection and deblending](assets/sourcier_banner.png)
 
-A PSF matched filter for finding astronomical objects, with a compact filter for separating them.
+Written by Calum Murray and Cail Daley.
 
-Extracted from [ShapePipe](https://github.com/CosmoStat/shapepipe) (`utilities/detection.py` and `modules/detection_package/`) with full git history preserved. Written by **Cail Daley** (current detector and two-filter implementation) and **Calum Murray** (PSF-filtered detection).
+`sourcier` is a PSF matched filter for finding astronomical objects, with a compact filter for separating them. It supports both deep coadd detection and metadetection's per-image detection, drawing footprints, splitting blended neighbours, and measuring SExtractor-compatible positions, fluxes, and sizes without running SExtractor.
 
-## What it does
-
-`sourcier` finds objects on deep coadds and on individual or sheared images (supporting both coadd source lists and metadetection's per-image detection), draws their footprints, splits blended neighbours, and measures SExtractor-compatible positions, fluxes, and sizes without running SExtractor.
-
-Matched filtering with the PSF is a standard technique for faint point-like source detection. `sourcier` pairs it with a compact round filter in two steps:
+Matched filtering with the PSF is standard for faint point-like source detection. `sourcier` separates two steps:
 
 1. **Finding objects (`psf_filter.py`, `choice.py`)**: cross-correlates the image with its local PSF and thresholds on the local filtered noise to decide which sources exist.
-2. **Separating them (`core.py`, `image.py`)**: uses a compact round Gaussian filter and single-pass flood-fill segmentation (`segment`) to draw footprints and deblend neighbours by saddle depth, avoiding elongated PSF-axis merges.
-
-## Installation
-
-```bash
-pip install .
-# With GalSim (optional, for `sourcier.moments()`):
-pip install ".[psf]"
-```
+2. **Separating them (`core.py`, `image.py`)**: uses a compact round Gaussian filter and single-pass flood-fill segmentation (`segment`) to draw footprints and deblend neighbours by saddle depth.
 
 ## Example on a simulated image
 
-Run [`examples/simulated_detection.py`](examples/simulated_detection.py) to generate a simulated astronomical image with an elliptical Moffat PSF, isolated sources, a close pair aligned along the PSF major axis, and a faint point source:
+Run [`examples/simulated_detection.py`](examples/simulated_detection.py) on a simulated sky with an elliptical Moffat PSF, a close pair along the PSF major axis, and a faint point source:
 
 ![sourcier simulated-image demo](assets/sourcier_demo.png)
 
@@ -35,6 +23,14 @@ cat, labels, sky_level, sky_noise = sourcier.detect_image(
     nsigma=4.0, minarea=5, mesh=128, mesh_filter=3,
     filtered=psf_matched_image, filtered_nsigma=4.0,
 )
+```
+
+## Installation
+
+```bash
+pip install .
+# With GalSim (optional, for `sourcier.moments()`):
+pip install ".[psf]"
 ```
 
 ## Acknowledgments
