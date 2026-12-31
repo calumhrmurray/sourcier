@@ -21,9 +21,11 @@ pip install .
 pip install ".[psf]"
 ```
 
-## Quick start
+## Example on a simulated image
 
-See [`examples/simulated_detection.py`](examples/simulated_detection.py) for a self-contained simulated-sky run:
+Run [`examples/simulated_detection.py`](examples/simulated_detection.py) to generate a simulated astronomical image with an elliptical Moffat PSF, isolated sources, a close pair aligned along the PSF major axis, and a faint point source:
+
+![sourcier simulated-image demo](assets/sourcier_demo.png)
 
 ```python
 import sourcier
