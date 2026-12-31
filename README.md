@@ -1,6 +1,6 @@
 # sourcier
 
-Source detection, deblending, and spatially varying PSF-matched filtering for astronomical images.
+A PSF matched filter for finding astronomical objects, with a compact filter for separating them.
 
 Extracted from [ShapePipe](https://github.com/CosmoStat/shapepipe) (`utilities/detection.py` and `modules/detection_package/`) with full git history preserved. The current detector and two-filter implementation were written primarily by **Cail Daley**, building on PSF-filtered detection work by **Calum Murray** and earlier ShapePipe / CosmoStat contributors.
 
@@ -8,16 +8,16 @@ Extracted from [ShapePipe](https://github.com/CosmoStat/shapepipe) (`utilities/d
 
 `sourcier` finds objects on deep coadds and on individual or sheared images (supporting both coadd source lists and metadetection's per-image detection), draws their footprints, splits blended neighbours, and measures SExtractor-compatible positions, fluxes, and sizes without running SExtractor.
 
-Matched filtering with the PSF is a standard technique for faint point-like source detection. `sourcier` separates two steps:
+Matched filtering with the PSF is a standard technique for faint point-like source detection. `sourcier` pairs it with a compact round filter in two steps:
 
-1. **Which objects exist (`psf_filter.py`, `choice.py`)**: cross-correlates the image with its local coadd PSF and thresholds on the local filtered noise to decide which sources are real.
-2. **Where their outlines are (`core.py`, `image.py`)**: uses a small round Gaussian filter and single-pass flood-fill segmentation (`segment`) to draw footprints and deblend neighbours by saddle depth, avoiding elongated PSF-axis merges.
+1. **Finding objects (`psf_filter.py`, `choice.py`)**: cross-correlates the image with its local PSF and thresholds on the local filtered noise to decide which sources exist.
+2. **Separating them (`core.py`, `image.py`)**: uses a compact round Gaussian filter and single-pass flood-fill segmentation (`segment`) to draw footprints and deblend neighbours by saddle depth, avoiding elongated PSF-axis merges.
 
 ## Installation
 
 ```bash
 pip install .
-# With GalSim (for moments / PSF filter utilities):
+# With GalSim (optional, for `sourcier.moments()`):
 pip install ".[psf]"
 ```
 

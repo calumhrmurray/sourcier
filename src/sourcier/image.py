@@ -92,7 +92,7 @@ def _detect_image(
         Sky mesh [pixels] and its median filter [meshes].
     filtered : numpy.ndarray, optional
         The image filtered by its PSF, which decides which objects are kept or
-        added (:func:`~shapepipe.modules.detection_package.choice.choose`).
+        added (:func:`~sourcier.choice.choose`).
     filtered_nsigma : float
         Its threshold, in sigma of its own noise there.
     flags : numpy.ndarray, optional

@@ -1,12 +1,12 @@
 """FILTER MADE FROM THE COADD'S PSF.
 
 The coadd cross-correlated with its local PSF (:func:`psf_filtered`) decides
-which objects of a tile exist (:mod:`~shapepipe.modules.detection_package.choice`),
+which objects of a tile exist (:mod:`~sourcier.choice`),
 while a round Gaussian (``KERNEL_FILE``) draws their outlines and splits
 blends.
 
 The coadd PSF at a tile position is the unweighted mean of the exposures' PSFs
-there, each evaluated at the position's CCD pixel by :func:`evaluate_psfex`,
+there, each evaluated at the position's CCD pixel by ``eval_psf``,
 with the acceptance gates of the shape fit, and resampled onto the tile's pixels
 through the local Jacobian of the two WCSs, which carries the CCD's flip and
 rotation relative to the tile.
@@ -16,7 +16,6 @@ Array convention: ``kernel[iy, ix]`` with ``iy`` increasing with tile ``y``.
 
 from concurrent.futures import ThreadPoolExecutor
 
-import galsim
 import numpy as np
 from astropy.wcs.wcs import InvalidCoordinateError
 from scipy import ndimage
@@ -82,6 +81,12 @@ def to_tile_grid(stamp, j_ccd, j_tile, size):
 
 def moments(img):
     """HSM adaptive moments of a stamp: g1, g2, sigma (px); NaN on failure."""
+    try:
+        import galsim
+    except ImportError as exc:
+        raise ImportError(
+            "galsim is required for sourcier.moments(); install with `pip install \"sourcier[psf]\"`."
+        ) from exc
     try:
         m = galsim.hsm.FindAdaptiveMom(
             galsim.Image(np.ascontiguousarray(img), scale=1.0),
@@ -325,7 +330,7 @@ def tile_filtered(image, weight, wcs, ccds, **gates):
     wcs : astropy.wcs.WCS
         Its WCS
     ccds : list of dict
-        The exposures' CCDs (:func:`collect_ccds`)
+        The exposures' CCDs (each with ``exp``, ``ccd``, ``wcs``, ``shape``, ``psf_path``)
     gates
         ``star_thresh`` and ``chi2_thresh`` of :func:`coadd_psf_grid`
 
@@ -526,10 +531,9 @@ def coadd_r_psfs(
     Objects are grouped by ``(covering_exposures, spatial_cell)`` so no group
     straddles an exposure seeing jump or CCD gap. Each group is evaluated at
     its medoid object (guaranteed to lie on every covering exposure's CCD),
-    each covering CCD's fitted model is extended with
-    :func:`~shapepipe.modules.ngmix_package.exposures.with_wing` so photometry
-    and shapes share one PSF, resampled onto the tile grid preserving flux per
-    unit sky area, and summed with the additive coadd weights from
+    each covering CCD's fitted model is optionally extended via ``wing_fn`` so
+    photometry and shapes share one PSF, resampled onto the tile grid preserving
+    flux per unit sky area, and summed with the additive coadd weights from
     :func:`solve_coadd_exposure_weights`.
 
     Parameters
@@ -541,7 +545,7 @@ def coadd_r_psfs(
     tile_weight : numpy.ndarray or None
         Coadd weight map for recovering SWarp exposure weights.
     ccds : list of dict
-        Exposure CCD metadata from :func:`collect_ccds`.
+        Exposure CCD metadata (each with ``exp``, ``ccd``, ``wcs``, ``shape``, ``psf_path``, ``fscale``).
     x_pix, y_pix : numpy.ndarray
         0-indexed tile pixel positions of all catalogue objects.
     ccd_size : sequence of 4 numbers, optional
@@ -569,6 +573,13 @@ def coadd_r_psfs(
         Returns ``None`` if ``ccds`` or ``x_pix`` is empty or no model covers
         any object.
     """
+    if eval_psf is None:
+        eval_psf = _default_eval_psf
+    if wing and wing_fn is None:
+        raise ValueError(
+            "wing=True requires a wing_fn callable (e.g. extending PSF "
+            "stamps with power-law wings); pass wing=False or wing_fn=..."
+        )
     x_arr = np.asarray(x_pix, dtype=np.float64)
     y_arr = np.asarray(y_pix, dtype=np.float64)
     n_obj = len(x_arr)
@@ -698,8 +709,6 @@ def coadd_r_psfs(
         except InvalidCoordinateError:
             continue
         # Every CCD whose photons are in the coadd enters the coadd PSF.
-        if eval_psf is None:
-            eval_psf = _default_eval_psf
         stamps = eval_psf(
             c["psf_path"],
             np.column_stack([cx + 1.0, cy + 1.0]),
@@ -711,11 +720,6 @@ def coadd_r_psfs(
             continue
         n_used_ccds += 1
         if wing:
-            if wing_fn is None:
-                raise ValueError(
-                    "wing=True requires a wing_fn callable (e.g. extending PSF "
-                    "stamps with power-law wings); pass wing=False or wing_fn=..."
-                )
             stamps = wing_fn(stamps)
             # Crop with margin around size x size before spline resampling;
             # unit-sum normalization over the winged stamp is preserved.

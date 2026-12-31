@@ -1,4 +1,4 @@
-"""Detection and measurement (``sourcier.segment``, ``sourcier.image``).
+"""Detection and measurement (``sourcier.core``, ``sourcier.image``).
 
 The reference is ``sep``, SExtractor's code as a library, on the same images.
 """
