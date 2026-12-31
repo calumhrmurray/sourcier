@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling>=1.21"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sourcier"
+version = "0.1.0"
+description = "PSF-filtered astronomical source detection, two-filter deblending, and coadd PSF filtering."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Cail Daley" },
+    { name = "Calum Murray", email = "calumhrmurray@gmail.com" },
+    { name = "ShapePipe / CosmoStat contributors" },
+]
+keywords = ["astronomy", "astrophysics", "weak-lensing", "source-detection", "psf"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Astronomy",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "astropy>=5.0",
+    "numba>=0.59",
+]
+
+[project.optional-dependencies]
+psf = ["galsim>=2.4"]
+dev = ["pytest>=7.0", "galsim>=2.4", "sep>=1.2"]
+
+[project.urls]
+Homepage = "https://github.com/calumhrmurray/sourcier"
+Repository = "https://github.com/calumhrmurray/sourcier"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sourcier"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

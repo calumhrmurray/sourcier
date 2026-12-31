@@ -29,7 +29,7 @@ import numpy as np
 from scipy import ndimage
 from scipy.spatial import cKDTree
 
-from shapepipe.utilities.detection import NO_ROW
+from .core import NO_ROW
 
 # Closest an island may lie to a round footprint (pixels, centre to centre)
 # and still be a new object. Larger than a new object's disc.

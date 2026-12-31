@@ -1,0 +1,40 @@
+# sourcier
+
+Source detection, deblending, and spatially varying PSF-matched filtering for astronomical images.
+
+Extracted from [ShapePipe](https://github.com/CosmoStat/shapepipe) (`utilities/detection.py` and `modules/detection_package/`) with full git history preserved. The current detector and two-filter implementation were written primarily by **Cail Daley**, building on PSF-filtered detection work by **Calum Murray** and earlier ShapePipe / CosmoStat contributors.
+
+## What it does
+
+`sourcier` finds objects on deep coadds and on individual or sheared images (supporting both coadd source lists and metadetection's per-image detection), draws their footprints, splits blended neighbours, and measures SExtractor-compatible positions, fluxes, and sizes without running SExtractor.
+
+Matched filtering with the PSF is a standard technique for faint point-like source detection. `sourcier` separates two steps:
+
+1. **Which objects exist (`psf_filter.py`, `choice.py`)**: cross-correlates the image with its local coadd PSF and thresholds on the local filtered noise to decide which sources are real.
+2. **Where their outlines are (`core.py`, `image.py`)**: uses a small round Gaussian filter and single-pass flood-fill segmentation (`segment`) to draw footprints and deblend neighbours by saddle depth, avoiding elongated PSF-axis merges.
+
+## Installation
+
+```bash
+pip install .
+# With GalSim (for moments / PSF filter utilities):
+pip install ".[psf]"
+```
+
+## Quick start
+
+See [`examples/simulated_detection.py`](examples/simulated_detection.py) for a self-contained simulated-sky run:
+
+```python
+import sourcier
+
+cat, labels, sky_level, sky_noise = sourcier.detect_image(
+    image, weight, header, round_kernel,
+    nsigma=4.0, minarea=5, mesh=128, mesh_filter=3,
+    filtered=psf_matched_image, filtered_nsigma=4.0,
+)
+```
+
+## License and attribution
+
+MIT License — see [`LICENSE`](LICENSE) and [`CITATION.cff`](CITATION.cff). Originally developed as part of ShapePipe (CosmoStat).

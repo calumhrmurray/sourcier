@@ -14,55 +14,24 @@ rotation relative to the tile.
 Array convention: ``kernel[iy, ix]`` with ``iy`` increasing with tile ``y``.
 """
 
-import os
 from concurrent.futures import ThreadPoolExecutor
 
 import galsim
 import numpy as np
-from astropy.io import fits
 from astropy.wcs.wcs import InvalidCoordinateError
 from scipy import ndimage
 from scipy.fft import irfft2, next_fast_len, rfft2
 from scipy.optimize import nnls
 
-from shapepipe.modules.detection_package.epochs import ccd_candidate_mask
-from shapepipe.modules.ngmix_package.exposures import WING_SIZE, with_wing
-from shapepipe.modules.psfex_interp_package.psfex_interp import evaluate_psfex
-from shapepipe.utilities import threads
+from ._runtime import claimed
+from .geometry import active_ccd_bounds, ccd_candidate_mask
 
 
-def collect_ccds(headers_path, exp_ids, psf_dirs, pattern):
-    """Collect exposure CCD metadata and PSFEx paths for one tile."""
-    from shapepipe.pipeline.sqlite_store import ImmutableSqliteDict
-
-    store = ImmutableSqliteDict(headers_path)
-    out = []
-    try:
-        for exp_id, psf_dir in zip(exp_ids, psf_dirs):
-            # data lists the indexed name (2362093p); headers and .psf files
-            # carry the base ID, as get_exp_output_dirs strips it.
-            exp = exp_id[:-1] if exp_id[-1].isalpha() else exp_id
-            hdrs = store[exp] if exp in store else store[exp_id]
-            for ccd, h in enumerate(hdrs):
-                if not isinstance(h, dict):
-                    continue
-                path = os.path.join(psf_dir, f"{pattern}-{exp}-{ccd}.psf")
-                if not os.path.exists(path):
-                    continue
-                hd = fits.Header.fromstring(h["header"])
-                out.append(
-                    dict(
-                        exp=exp,
-                        ccd=ccd,
-                        wcs=h["WCS"],
-                        psf_path=path,
-                        shape=(int(hd["NAXIS2"]), int(hd["NAXIS1"])),
-                        fscale=float(hd.get("FSCALE", 1.0)),
-                    )
-                )
-    finally:
-        store.close()
-    return out
+def _default_eval_psf(psf_path, pos, **kwargs):
+    raise ValueError(
+        "No eval_psf callable was provided. Pass eval_psf=<callable> "
+        "(e.g. evaluate_psfex from the PSF measurement package)."
+    )
 
 
 def jacobians_batch(wcs, x, y, origin=0, h=1.0):
@@ -132,6 +101,7 @@ def coadd_psf_grid(
     star_thresh=22,
     chi2_thresh=2.0,
     reserve_verdict=True,
+    eval_psf=None,
 ):
     """The coadd PSF on an n_grid x n_grid lattice of tile positions.
 
@@ -162,6 +132,8 @@ def coadd_psf_grid(
         over covering exposures (NaN where none), ``n_exp`` per point and
         ``n_ccd_models``
     """
+    if eval_psf is None:
+        eval_psf = _default_eval_psf
     ny, nx = tile_shape
     gx = (np.arange(n_grid) + 0.5) * nx / n_grid
     gy = (np.arange(n_grid) + 0.5) * ny / n_grid
@@ -182,8 +154,8 @@ def coadd_psf_grid(
         if not inside.any():
             continue
         idx, cx, cy = near[inside], cx[inside], cy[inside]
-        # evaluate_psfex takes 1-indexed CCD positions (as SExtractor XWIN_IMAGE)
-        stamps = evaluate_psfex(
+        # eval_psf takes 1-indexed CCD positions (as SExtractor XWIN_IMAGE)
+        stamps = eval_psf(
             c["psf_path"],
             np.column_stack([cx + 1.0, cy + 1.0]),
             star_thresh=star_thresh,
@@ -336,7 +308,7 @@ def psf_filtered(img, weight, grid, size=15):
                 )
         out[r0:r1, c0:c1] = acc
 
-    with ThreadPoolExecutor(threads.claimed()) as pool:
+    with ThreadPoolExecutor(claimed()) as pool:
         list(pool.map(fill, cells))
     return out
 
@@ -375,8 +347,6 @@ def tile_filtered(image, weight, wcs, ccds, **gates):
 
 def _ccd_bounds(c, ccd_size):
     """Return ``(xlo, xhi, ylo, yhi)`` bounds in 0-based CCD pixels."""
-    from .epochs import active_ccd_bounds
-
     cny, cnx = c["shape"]
     if ccd_size is not None:
         return tuple(float(v) for v in active_ccd_bounds((cnx, cny), ccd_size))
@@ -548,6 +518,8 @@ def coadd_r_psfs(
     n_cell=10,
     max_groups=480,
     wing=True,
+    eval_psf=None,
+    wing_fn=None,
 ):
     """Build the r-band coadd PSF at every object's place from exposure models.
 
@@ -651,6 +623,8 @@ def coadd_r_psfs(
             cov[hit, ei] = True
             ccd_of[hit, ei] = ci
 
+    if eval_psf is None:
+        eval_psf = _default_eval_psf
     ny, nx = tile_shape
     packed_cov = np.packbits(cov, axis=1)
 
@@ -724,7 +698,9 @@ def coadd_r_psfs(
         except InvalidCoordinateError:
             continue
         # Every CCD whose photons are in the coadd enters the coadd PSF.
-        stamps = evaluate_psfex(
+        if eval_psf is None:
+            eval_psf = _default_eval_psf
+        stamps = eval_psf(
             c["psf_path"],
             np.column_stack([cx + 1.0, cy + 1.0]),
             star_thresh=1,
@@ -735,9 +711,14 @@ def coadd_r_psfs(
             continue
         n_used_ccds += 1
         if wing:
-            stamps = with_wing(stamps, None, WING_SIZE)
+            if wing_fn is None:
+                raise ValueError(
+                    "wing=True requires a wing_fn callable (e.g. extending PSF "
+                    "stamps with power-law wings); pass wing=False or wing_fn=..."
+                )
+            stamps = wing_fn(stamps)
             # Crop with margin around size x size before spline resampling;
-            # unit-sum normalization over WING_SIZE x WING_SIZE is preserved.
+            # unit-sum normalization over the winged stamp is preserved.
             crop = min(stamps.shape[-1], size + 20)
             if crop % 2 == 0:
                 crop = min(stamps.shape[-1], crop + 1)

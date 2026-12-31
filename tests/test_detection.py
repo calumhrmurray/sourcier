@@ -1,4 +1,4 @@
-"""Detection and measurement (``utilities/detection.py``, ``detection_package``).
+"""Detection and measurement (``sourcier.segment``, ``sourcier.image``).
 
 The reference is ``sep``, SExtractor's code as a library, on the same images.
 """
@@ -6,12 +6,11 @@ The reference is ``sep``, SExtractor's code as a library, on the same images.
 import galsim
 import numpy as np
 import pytest
-import sep
 from astropy.io import fits
 from scipy.spatial import cKDTree
 
-from shapepipe.modules.detection_package import detection as script
-from shapepipe.utilities import detection
+from sourcier import core as detection
+from sourcier import image as script
 
 SIDE, NOISE, SKY = 1024, 5.0, 300.0
 GAUSS = np.exp(-0.5 * np.add.outer(np.arange(-3, 4) ** 2, np.arange(-3, 4) ** 2) / 1.3**2)
@@ -75,6 +74,7 @@ def ours(scene):
 def test_the_sky_and_its_noise(scene, ours):
     """The sky to a tenth of the noise, whatever the weight's scale, and the
     same as the reference's to a hundredth of it."""
+    sep = pytest.importorskip("sep")
     image, sky, _, _ = scene
     _, _, level, noise = ours
     reference = sep.Background(image, bw=64, bh=64, fw=3, fh=3)
@@ -87,6 +87,7 @@ def test_the_sky_and_its_noise(scene, ours):
 
 
 def test_objects_and_measurements_are_the_references(scene, ours):
+    sep = pytest.importorskip("sep")
     image, _, pos, flux = scene
     cat, labels, level, noise = ours
     found = np.column_stack([cat["XWIN_IMAGE"], cat["YWIN_IMAGE"]]) - 1

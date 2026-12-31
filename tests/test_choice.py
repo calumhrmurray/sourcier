@@ -1,16 +1,12 @@
-"""Unit tests for shapepipe.modules.detection_package.choice."""
-
-from pathlib import Path
+"""Unit tests for sourcier.choice."""
 
 import galsim
 import numpy as np
 from astropy.io import fits
 from scipy.signal import fftconvolve
 
-from shapepipe.modules.detection_package import choice as ch
-from shapepipe.modules.detection_package.detection import detect_image, read_kernel
-
-CONFIG = Path(__file__).parents[2] / "workflow" / "config" / "cfis"
+from sourcier import choice as ch
+from sourcier.image import detect_image
 
 
 def test_assign_islands_rules():
@@ -127,7 +123,15 @@ def test_round_outlines_with_the_psf_filtered_choice():
         CRPIX1=300.0, CRPIX2=300.0, CD1_1=-5.2e-5, CD2_2=5.2e-5, CD1_2=0.0,
         CD2_1=0.0, GAIN=1e6, SATURATE=1e9,
     ))
-    kernel = read_kernel(CONFIG / "gauss_3.0_7x7.conv")
+    kernel = np.array([
+        [0.004963, 0.021388, 0.051328, 0.068707, 0.051328, 0.021388, 0.004963],
+        [0.021388, 0.092163, 0.221178, 0.296069, 0.221178, 0.092163, 0.021388],
+        [0.051328, 0.221178, 0.530797, 0.710525, 0.530797, 0.221178, 0.051328],
+        [0.068707, 0.296069, 0.710525, 0.951108, 0.710525, 0.296069, 0.068707],
+        [0.051328, 0.221178, 0.530797, 0.710525, 0.530797, 0.221178, 0.051328],
+        [0.021388, 0.092163, 0.221178, 0.296069, 0.221178, 0.092163, 0.021388],
+        [0.004963, 0.021388, 0.051328, 0.068707, 0.051328, 0.021388, 0.004963],
+    ])
     pixels = 1 / np.sqrt(np.sum((kernel / kernel.sum()) ** 2))
 
     def detect(**choice):

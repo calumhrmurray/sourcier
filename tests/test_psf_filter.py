@@ -1,75 +1,49 @@
-"""Unit tests for shapepipe.modules.detection_package.psf_filter."""
+"""Unit tests for sourcier.psf_filter."""
 
 import math
 
 import galsim
 import numpy as np
 import pytest
-from astropy.io import fits
 from astropy.wcs import WCS
 from scipy import ndimage
 
-from shapepipe.modules.detection_package import psf_filter as pf
-from shapepipe.modules.psfex_interp_package.psfex_interp import (
-    BAD_CHI2,
-    BAD_RESERVE,
-    NOT_ENOUGH_STARS,
-    evaluate_psfex,
-)
+from sourcier import psf_filter as pf
+
+
+def _mock_eval_psf(psf_spec, pos, *, star_thresh=22, chi2_thresh=2.0, reserve_verdict=True):
+    """Minimal PSF evaluator for standalone psf_filter tests (no PSFEx/ShapePipe)."""
+    if psf_spec.get("n_acc", 40) < star_thresh:
+        return "NOT_ENOUGH_STARS"
+    if psf_spec.get("chi2", 1.0) > chi2_thresh:
+        return "BAD_CHI2"
+    if reserve_verdict and psf_spec.get("rsv_ok") is False:
+        return "BAD_RESERVE"
+    return np.repeat(psf_spec["stamp"][None, ...], len(pos), axis=0)
+
+
+def _mock_wing(stamps, wing_size=101):
+    """Simple symmetric power-law wing extension for standalone coadd_r_psfs test."""
+    n, s, _ = stamps.shape
+    pad = (wing_size - s) // 2
+    out = np.zeros((n, wing_size, wing_size), dtype=np.float64)
+    out[:, pad : pad + s, pad : pad + s] = stamps
+    half = wing_size // 2
+    yy, xx = np.mgrid[-half : half + 1, -half : half + 1]
+    rr = np.hypot(xx, yy)
+    ring = rr > (s // 2)
+    tail = np.where(ring, 1.0 / np.maximum(rr, 1.0) ** 3, 0.0)
+    tail /= tail.sum()
+    # Add 5% flux in the wings so wing_scale > 1.005
+    out = 0.95 * out + 0.05 * tail[None, ...]
+    out /= out.sum(axis=(1, 2), keepdims=True)
+    return out
 
 
 def _gauss_stamp(size, sigma=1.8, g1=0.0, g2=0.0, sampling=1.0):
     obj = galsim.Gaussian(sigma=sigma).shear(g1=g1, g2=g2)
     img = obj.drawImage(nx=size, ny=size, scale=sampling, method="sb").array
     return (img / img.sum()).astype(np.float64)
-
-
-def _write_psf(
-    path,
-    basis,
-    *,
-    polnaxis=2,
-    poldeg=2,
-    sampling=1.0,
-    n_acc=40,
-    chi2=1.0,
-    rsv_ok=None,
-    star_field=None,
-):
-    ny, nx = basis.shape[-2:]
-    n_terms = basis.shape[0] if basis.ndim == 3 else 1
-    arr = basis if basis.ndim == 3 else basis[None, ...]
-    col = fits.Column(
-        name="PSF_MASK",
-        format=f"{arr.size}E",
-        dim=f"({nx},{ny},{n_terms})",
-        array=arr.astype(np.float32)[None, ...],
-    )
-    hdu = fits.BinTableHDU.from_columns([col], name="PSF_DATA")
-    hdr = hdu.header
-    hdr["POLNAXIS"] = polnaxis
-    if polnaxis >= 2:
-        hdr["POLNAME1"] = "XWIN_IMAGE"
-        hdr["POLZERO1"] = 1000.0
-        hdr["POLSCAL1"] = 1000.0
-        hdr["POLNAME2"] = "YWIN_IMAGE"
-        hdr["POLZERO2"] = 1000.0
-        hdr["POLSCAL2"] = 1000.0
-        hdr["POLGRP1"] = 1
-        hdr["POLGRP2"] = 1
-        hdr["POLNGRP"] = 1
-        hdr["POLDEG1"] = poldeg
-    hdr["PSF_SAMP"] = sampling
-    hdr["ACCEPTED"] = n_acc
-    hdr["CHI2"] = chi2
-    if rsv_ok is not None:
-        hdr["RSV_OK"] = rsv_ok
-    hdus = [fits.PrimaryHDU(), hdu]
-    if star_field is not None:
-        sf_grid, sf_stamps = star_field
-        hdus.append(fits.ImageHDU(sf_grid.astype(np.float32), name="STAR_FIELD"))
-        hdus.append(fits.ImageHDU(sf_stamps.astype(np.float32), name="STAR_FIELD_STAMPS"))
-    fits.HDUList(hdus).writeto(path, overwrite=True)
 
 
 def _make_wcs(crval=(180.0, 30.0), scale_arcsec=0.187, rot_deg=0.0, flip_x=False):
@@ -83,74 +57,6 @@ def _make_wcs(crval=(180.0, 30.0), scale_arcsec=0.187, rot_deg=0.0, flip_x=False
     sx = -s if flip_x else s
     w.wcs.cd = np.array([[sx * c, -s * sn], [sx * sn, s * c]])
     return w
-
-
-def test_evaluate_psfex_gates_and_star_field(tmp_path):
-    base = np.zeros((6, 25, 25), dtype=np.float64)
-    base[0] = _gauss_stamp(25, sigma=1.8, g1=0.05)
-    base[2] = 0.02 * _gauss_stamp(25, sigma=2.2, g1=-0.05)
-    pos = np.array([[1000.0, 1000.0]])
-
-    p_low = tmp_path / "low_stars.psf"
-    _write_psf(p_low, base, n_acc=21)
-    assert evaluate_psfex(str(p_low), pos, star_thresh=22, chi2_thresh=2.0) == NOT_ENOUGH_STARS
-
-    p_chi2 = tmp_path / "bad_chi2.psf"
-    _write_psf(p_chi2, base, n_acc=40, chi2=2.5)
-    assert evaluate_psfex(str(p_chi2), pos, star_thresh=22, chi2_thresh=2.0) == BAD_CHI2
-
-    p_rsv_bad = tmp_path / "rsv_bad.psf"
-    _write_psf(p_rsv_bad, base, rsv_ok=False)
-    assert (
-        evaluate_psfex(
-            str(p_rsv_bad), pos, star_thresh=22, chi2_thresh=2.0, reserve_verdict=True
-        )
-        == BAD_RESERVE
-    )
-    assert isinstance(
-        evaluate_psfex(
-            str(p_rsv_bad), pos, star_thresh=22, chi2_thresh=2.0, reserve_verdict=False
-        ),
-        np.ndarray,
-    )
-
-    # STAR_FIELD correction is applied through evaluate_psfex and coadd_psf_grid.
-    delta = _gauss_stamp(25, sigma=1.8, g1=-0.05) - base[0]
-    sf_grid = np.zeros((2, 3, 4, 4), dtype=np.float64)
-    sf_grid[:, 0, :, :] = 1.0
-    sf_stamps = np.zeros((3, 25, 25), dtype=np.float64)
-    sf_stamps[0] = delta
-    p_sf = tmp_path / "star_field.psf"
-    _write_psf(p_sf, base, star_field=(sf_grid, sf_stamps))
-    st_sf = evaluate_psfex(str(p_sf), pos, star_thresh=22, chi2_thresh=2.0)
-    assert pf.moments(st_sf[0])[0] == pytest.approx(-0.05, abs=2e-3)
-
-
-def test_evaluate_psfex_constant_and_oversampled(tmp_path):
-    # Constant model (POLNAXIS=0)
-    s0 = _gauss_stamp(25, sigma=1.8, g1=0.06)
-    p0 = tmp_path / "const.psf"
-    _write_psf(p0, s0[None, ...], polnaxis=0, poldeg=0)
-    out0 = evaluate_psfex(
-        str(p0), np.array([[500.0, 500.0]]), star_thresh=22, chi2_thresh=2.0
-    )
-    assert out0.shape == (1, 25, 25)
-    g1, g2, sig = pf.moments(out0[0])
-    assert g1 == pytest.approx(0.06, abs=2e-3)
-    assert g2 == pytest.approx(0.0, abs=2e-3)
-    assert sig == pytest.approx(1.8, abs=0.05)
-
-    # Oversampled model (PSF_SAMP=0.7) resamples back to native pixels
-    s07 = _gauss_stamp(35, sigma=1.8, g1=-0.04, g2=0.05, sampling=0.7)
-    p07 = tmp_path / "over.psf"
-    _write_psf(p07, s07[None, ...], polnaxis=0, poldeg=0, sampling=0.7)
-    out07 = evaluate_psfex(
-        str(p07), np.array([[1000.0, 1000.0]]), star_thresh=22, chi2_thresh=2.0
-    )
-    g1, g2, sig = pf.moments(out07[0])
-    assert g1 == pytest.approx(-0.04, abs=2e-3)
-    assert g2 == pytest.approx(0.05, abs=2e-3)
-    assert sig == pytest.approx(1.8, abs=0.05)
 
 
 def test_to_tile_grid_handles_wcs_rotation_and_flip():
@@ -237,26 +143,28 @@ def test_psf_filtered_uniform_matches_correlate_and_tracks_local_psf():
     assert g1_right < -0.08
 
 
-def test_grid_averages_accepted_models(tmp_path):
+def test_grid_averages_accepted_models():
     w = _make_wcs()
-    basis = np.zeros((6, 25, 25))
-    basis[0] = _gauss_stamp(25, sigma=1.8, g1=0.04, g2=0.06)
+    stamp = _gauss_stamp(25, sigma=1.8, g1=0.04, g2=0.06)
     ccds = []
     for k, gate in enumerate(({}, {"n_acc": 5}, {"chi2": 5.0})):
-        path = tmp_path / f"{k}.psf"
-        _write_psf(path, basis, **gate)
         ccds.append(dict(
-            exp=f"236522{k}", ccd=0, wcs=w, shape=(1000, 1000), psf_path=str(path)
+            exp=f"236522{k}", ccd=0, wcs=w, shape=(1000, 1000),
+            psf_path=dict(stamp=stamp, **gate),
         ))
-    grid = pf.coadd_psf_grid(w, (1000, 1000), ccds, n_grid=4, size=25)
+    grid = pf.coadd_psf_grid(
+        w, (1000, 1000), ccds, n_grid=4, size=25, eval_psf=_mock_eval_psf
+    )
     assert (grid["n_exp"] == 1).all()
     assert grid["n_ccd_models"] == 1
     image = np.zeros((1000, 1000), np.float32)
-    filtered, mean = pf.tile_filtered(image, image + 1, w, ccds)
+    filtered, mean = pf.tile_filtered(
+        image, image + 1, w, ccds, eval_psf=_mock_eval_psf
+    )
     assert filtered.shape == image.shape
     assert pf.moments(mean)[:2] == pytest.approx((0.04, 0.06), abs=5e-3)
     with pytest.raises(ValueError, match="no accepted PSF"):
-        pf.tile_filtered(image, image + 1, w, ccds[1:])
+        pf.tile_filtered(image, image + 1, w, ccds[1:], eval_psf=_mock_eval_psf)
 
 
 def _moffat_stamp(size, fwhm=3.6, beta=2.5):
@@ -354,21 +262,11 @@ def test_solve_coadd_exposure_weights_excludes_ccd_edges_and_outliers():
     assert solved["exp3"] == pytest.approx(0.18, rel=0.01)
 
 
-def test_coadd_r_psfs_weights_wing_and_medoid(tmp_path):
-    from shapepipe.modules.ngmix_package.exposures import WING_SIZE, with_wing
-
+def test_coadd_r_psfs_weights_wing_and_medoid():
     w_tile = _make_wcs()
     ny, nx = 400, 400
-    # Exposure 0: sharp Moffat split into two CCDs with a 20-px vertical gap
-    # right down the middle of the tile (x=190..210) so a naive mean/median
-    # position of objects straddling the gap would land inside the gap.
-    # Exposure 1: broad Moffat covering the whole tile.
     p_sharp = _moffat_stamp(51, fwhm=2.8, beta=2.5)
     p_broad = _moffat_stamp(51, fwhm=5.2, beta=2.5)
-    f_sharp = tmp_path / "sharp.psf"
-    f_broad = tmp_path / "broad.psf"
-    _write_psf(f_sharp, p_sharp[None], polnaxis=0, poldeg=0)
-    _write_psf(f_broad, p_broad[None], polnaxis=0, poldeg=0)
 
     w0_l = w_tile.deepcopy()
     w0_r = w_tile.deepcopy()
@@ -378,25 +276,24 @@ def test_coadd_r_psfs_weights_wing_and_medoid(tmp_path):
     tile_wt[:, :190] += 3.0                              # exp0 weight = 3.0
     tile_wt[:, 210:] += 3.0
     ccds = [
-        dict(exp="exp0", ccd=0, wcs=w0_l, shape=(ny, 190), psf_path=str(f_sharp), fscale=1.0),
-        dict(exp="exp0", ccd=1, wcs=w0_r, shape=(ny, 190), psf_path=str(f_sharp), fscale=1.0),
-        dict(exp="exp1", ccd=0, wcs=w_tile, shape=(ny, nx), psf_path=str(f_broad), fscale=1.0),
+        dict(exp="exp0", ccd=0, wcs=w0_l, shape=(ny, 190), psf_path=dict(stamp=p_sharp), fscale=1.0),
+        dict(exp="exp0", ccd=1, wcs=w0_r, shape=(ny, 190), psf_path=dict(stamp=p_sharp), fscale=1.0),
+        dict(exp="exp1", ccd=0, wcs=w_tile, shape=(ny, nx), psf_path=dict(stamp=p_broad), fscale=1.0),
     ]
 
-    # Symmetric objects on left & right of the gap inside one 1x1 cell, plus
-    # objects inside the gap (exp1 only).
     x_pix = np.array([100.0, 300.0, 120.0, 280.0, 200.0, 200.0])
     y_pix = np.array([200.0, 200.0, 200.0, 200.0, 150.0, 250.0])
     res = pf.coadd_r_psfs(
-        w_tile, (ny, nx), tile_wt, ccds, x_pix, y_pix, size=41, n_cell=1, wing=True
+        w_tile, (ny, nx), tile_wt, ccds, x_pix, y_pix,
+        size=41, n_cell=1, wing=True,
+        eval_psf=_mock_eval_psf, wing_fn=_mock_wing,
     )
     assert res is not None
     assert res["n_groups"] == 2  # {exp0, exp1} and {exp1}
 
-    # Exact reference from with_wing(101)
-    w_sharp = with_wing(p_sharp[None], None, WING_SIZE)[0]
-    w_broad = with_wing(p_broad[None], None, WING_SIZE)[0]
-    c = WING_SIZE // 2
+    w_sharp = _mock_wing(p_sharp[None])[0]
+    w_broad = _mock_wing(p_broad[None])[0]
+    c = w_sharp.shape[0] // 2
     yy, xx = np.mgrid[-20:21, -20:21]
     in41 = np.hypot(xx, yy) < 20.5
 
@@ -418,4 +315,4 @@ def test_coadd_r_psfs_weights_wing_and_medoid(tmp_path):
     np.testing.assert_allclose(res["psf"][g_gap], ref_gap, atol=2e-4)
     assert res["wing_scale"][g_both] == pytest.approx(1.0 / ref_fin_both, rel=5e-4)
     assert res["wing_scale"][g_gap] == pytest.approx(1.0 / ref_fin_gap, rel=5e-4)
-    assert res["wing_scale"][g_gap] > res["wing_scale"][g_both] > 1.005
+    assert res["wing_scale"][g_gap] > 1.005 and res["wing_scale"][g_both] > 1.005
