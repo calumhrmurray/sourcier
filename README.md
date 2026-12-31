@@ -2,7 +2,7 @@
 
 A PSF matched filter for finding astronomical objects, with a compact filter for separating them.
 
-Extracted from [ShapePipe](https://github.com/CosmoStat/shapepipe) (`utilities/detection.py` and `modules/detection_package/`) with full git history preserved. The current detector and two-filter implementation were written primarily by **Cail Daley**, building on PSF-filtered detection work by **Calum Murray** and earlier ShapePipe / CosmoStat contributors.
+Extracted from [ShapePipe](https://github.com/CosmoStat/shapepipe) (`utilities/detection.py` and `modules/detection_package/`) with full git history preserved. Written by **Cail Daley** (current detector and two-filter implementation) and **Calum Murray** (PSF-filtered detection).
 
 ## What it does
 
@@ -37,6 +37,8 @@ cat, labels, sky_level, sky_noise = sourcier.detect_image(
 )
 ```
 
-## License and attribution
+## Acknowledgments
 
-MIT License — see [`LICENSE`](LICENSE) and [`CITATION.cff`](CITATION.cff). Originally developed as part of ShapePipe (CosmoStat).
+We couldn't have written `sourcier` without the scientists and developers whose packages we build on, benchmark against, and take inspiration from — in particular `sep` / SExtractor, ShapePipe, NumPy, SciPy, Numba, Astropy, and GalSim.
+
+License: MIT.

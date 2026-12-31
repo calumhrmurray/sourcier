@@ -1,6 +1,6 @@
 cff-version: 1.2.0
-title: "sourcier: PSF-filtered astronomical source detection and deblending"
-message: "If you use this software, please cite it and ShapePipe."
+title: "sourcier: PSF-matched source detection with compact-filter separation"
+message: "If you use this software, please cite it."
 type: software
 license: MIT
 authors:
@@ -9,15 +9,6 @@ authors:
     affiliation: "CEA Paris-Saclay / CosmoStat"
   - family-names: Murray
     given-names: Calum
-    affiliation: "CEA Paris-Saclay / CosmoStat"
-  - family-names: Farrens
-    given-names: Samuel
-    affiliation: "CEA Paris-Saclay / CosmoStat"
-  - family-names: Guinot
-    given-names: Axel
-    affiliation: "CEA Paris-Saclay / CosmoStat"
-  - family-names: Kilbinger
-    given-names: Martin
     affiliation: "CEA Paris-Saclay / CosmoStat"
 keywords:
   - astronomy
