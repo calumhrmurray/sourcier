@@ -119,8 +119,10 @@ def _detect_image(
     labels, _, under = detection.detect(filt, filt_noise, nsigma, minarea=minarea)
     status = None
     if filtered is not None:
-        filtered = filtered.astype(np.float32)
-        level_f, noise_f, _ = detection.sky(filtered, weight, mesh, mesh_filter)
+        filtered = filtered.astype(np.float32, copy=False)
+        level_f, noise_f, _ = detection._sky(
+            filtered, weight, mesh, mesh_filter, need_scale=False
+        )
         filtered = filtered - level_f
         # The filter follows the PSF, so the noise it leaves changes over the
         # tile: measured in each mesh, with the weight's steps inside it.

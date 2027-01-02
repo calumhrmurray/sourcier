@@ -49,35 +49,218 @@ MIN_AREA = 3
 # --------------------------------------------------------------------------- #
 
 @njit(cache=True)
-def _mode(values):
-    """Sky level and noise of a mesh: ``2.5 median - 1.5 mean`` after clipping
-    at 3 sigma about the median until sigma settles; the median if the
-    clipped distribution is still skewed."""
-    v = np.sort(values)
-    n = v.size
-    s1 = np.zeros(n + 1)
-    s2 = np.zeros(n + 1)
-    zero = v[n // 2]
+def _radix_sort_f32_inplace(vals, keys, tmp, c0, c1, c2, n):
+    """In-place ascending LSD radix sort (11/11/10-bit) for finite float32."""
+    c0[:] = 0
+    c1[:] = 0
+    c2[:] = 0
+    uview = vals.view(np.uint32)
+    mask11 = np.uint32(0x7FF)
+    sign_bit = np.uint32(0x80000000)
+    all_ones = np.uint32(0xFFFFFFFF)
     for i in range(n):
-        d = v[i] - zero
-        s1[i + 1] = s1[i] + d
-        s2[i + 1] = s2[i] + d * d
-    lo, hi = 0, n
-    # A first cut at 2 sigma about the mean takes the brightest objects out.
-    mean = s1[n] / n
-    sigma = np.sqrt(max(s2[n] / n - mean * mean, 0.0))
+        u = uview[i]
+        k = (u ^ sign_bit) if (u < sign_bit) else (u ^ all_ones)
+        keys[i] = k
+        c0[k & mask11] += 1
+        c1[(k >> np.uint32(11)) & mask11] += 1
+        c2[k >> np.uint32(22)] += 1
+
+    do0 = True
+    s = np.int32(0)
+    for b in range(2048):
+        cnt = c0[b]
+        if cnt == n:
+            do0 = False
+        c0[b] = s
+        s += cnt
+
+    do1 = True
+    s = np.int32(0)
+    for b in range(2048):
+        cnt = c1[b]
+        if cnt == n:
+            do1 = False
+        c1[b] = s
+        s += cnt
+
+    do2 = True
+    s = np.int32(0)
+    for b in range(1024):
+        cnt = c2[b]
+        if cnt == n:
+            do2 = False
+        c2[b] = s
+        s += cnt
+
+    src_is_keys = True
+    if do0:
+        for i in range(n):
+            k = keys[i]
+            b = k & mask11
+            pos = c0[b]
+            tmp[pos] = k
+            c0[b] = pos + 1
+        src_is_keys = False
+    if do1:
+        if src_is_keys:
+            for i in range(n):
+                k = keys[i]
+                b = (k >> np.uint32(11)) & mask11
+                pos = c1[b]
+                tmp[pos] = k
+                c1[b] = pos + 1
+            src_is_keys = False
+        else:
+            for i in range(n):
+                k = tmp[i]
+                b = (k >> np.uint32(11)) & mask11
+                pos = c1[b]
+                keys[pos] = k
+                c1[b] = pos + 1
+            src_is_keys = True
+    if do2:
+        if src_is_keys:
+            for i in range(n):
+                k = keys[i]
+                b = k >> np.uint32(22)
+                pos = c2[b]
+                tmp[pos] = k
+                c2[b] = pos + 1
+            src_is_keys = False
+        else:
+            for i in range(n):
+                k = tmp[i]
+                b = k >> np.uint32(22)
+                pos = c2[b]
+                keys[pos] = k
+                c2[b] = pos + 1
+            src_is_keys = True
+
+    if src_is_keys:
+        for i in range(n):
+            k = keys[i]
+            uview[i] = (k ^ sign_bit) if (k >= sign_bit) else (k ^ all_ones)
+    else:
+        for i in range(n):
+            k = tmp[i]
+            uview[i] = (k ^ sign_bit) if (k >= sign_bit) else (k ^ all_ones)
+
+
+@njit(cache=True)
+def _median_3way(a, n):
+    """Exact median of ``a[:n]`` in-place via 3-way quickselect."""
+    if n == 0:
+        return np.nan
+    if n == 1:
+        return float(a[0])
+    target = n // 2
+    lo = 0
+    hi = n - 1
+    lt = 0
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        x0, x1, x2 = a[lo], a[mid], a[hi]
+        if x0 > x1:
+            x0, x1 = x1, x0
+        if x1 > x2:
+            x1, x2 = x2, x1
+        if x0 > x1:
+            x0, x1 = x1, x0
+        pivot = x1
+        lt = lo
+        gt = hi
+        i = lo
+        while i <= gt:
+            v = a[i]
+            if v < pivot:
+                a[i], a[lt] = a[lt], v
+                lt += 1
+                i += 1
+            elif v > pivot:
+                a[i], a[gt] = a[gt], v
+                gt -= 1
+            else:
+                i += 1
+        if target < lt:
+            hi = lt - 1
+        elif target > gt:
+            lo = gt + 1
+        else:
+            break
+    hi_med = float(a[target])
+    if (n & 1) == 1:
+        return hi_med
+    if lo < hi and lt < target:
+        return hi_med
+    lo_med = a[0]
+    for i in range(1, target):
+        if a[i] > lo_med:
+            lo_med = a[i]
+    return 0.5 * (float(lo_med) + hi_med)
+
+
+@njit(cache=True)
+def _mode_sorted(v, n):
+    """Sky level and noise from a sorted 1D array ``v[:n]``."""
+    zero = float(v[n // 2])
+    sum1 = 0.0
+    sum2 = 0.0
+    for i in range(n):
+        d = float(v[i]) - zero
+        sum1 += d
+        sum2 += d * d
+    mean = sum1 / n
+    sigma = np.sqrt(max(sum2 / n - mean * mean, 0.0))
     med = mean
     cut = 2.0
+    prev_lo = 0
+    prev_hi = n
+    fresh_clipped = True
     for _ in range(100):
-        lo = np.searchsorted(v, zero + med - cut * sigma)
-        hi = np.searchsorted(v, zero + med + cut * sigma, side="right")
+        lo = np.searchsorted(v[:n], zero + med - cut * sigma)
+        hi = np.searchsorted(v[:n], zero + med + cut * sigma, side="right")
         m = hi - lo
         if m < 2:
             break
-        mean = (s1[hi] - s1[lo]) / m
+        # Recompute fresh on the first clip (removes bright outliers cleanly)
+        # or if the delta is larger than the remaining interval; otherwise
+        # incrementally update sum1/sum2 on the moved boundaries only.
+        delta = abs(lo - prev_lo) + abs(hi - prev_hi)
+        if fresh_clipped or lo >= prev_hi or hi <= prev_lo or delta >= m:
+            sum1 = 0.0
+            sum2 = 0.0
+            for i in range(lo, hi):
+                d = float(v[i]) - zero
+                sum1 += d
+                sum2 += d * d
+            fresh_clipped = False
+        else:
+            if lo > prev_lo:
+                for i in range(prev_lo, lo):
+                    d = float(v[i]) - zero
+                    sum1 -= d
+                    sum2 -= d * d
+            elif lo < prev_lo:
+                for i in range(lo, prev_lo):
+                    d = float(v[i]) - zero
+                    sum1 += d
+                    sum2 += d * d
+            if hi < prev_hi:
+                for i in range(hi, prev_hi):
+                    d = float(v[i]) - zero
+                    sum1 -= d
+                    sum2 -= d * d
+            elif hi > prev_hi:
+                for i in range(prev_hi, hi):
+                    d = float(v[i]) - zero
+                    sum1 += d
+                    sum2 += d * d
+        prev_lo, prev_hi = lo, hi
+        mean = sum1 / m
         last = sigma
-        sigma = np.sqrt(max((s2[hi] - s2[lo]) / m - mean * mean, 0.0))
-        med = 0.5 * (v[lo + (m - 1) // 2] + v[lo + m // 2]) - zero
+        sigma = np.sqrt(max(sum2 / m - mean * mean, 0.0))
+        med = 0.5 * (float(v[lo + (m - 1) // 2]) + float(v[lo + m // 2])) - zero
         if cut == 3.0 and abs(sigma - last) <= 1e-4 * last:
             break
         cut = 3.0
@@ -86,31 +269,141 @@ def _mode(values):
     return zero + med, sigma
 
 
+@njit(cache=True)
+def _mode(values):
+    """Sky level and noise of a mesh: ``2.5 median - 1.5 mean`` after clipping
+    at 3 sigma about the median until sigma settles; the median if the
+    clipped distribution is still skewed."""
+    v = np.sort(values)
+    return _mode_sorted(v, v.size)
+
+
 @njit(cache=True, parallel=True)
-def _meshes(image, weight, size):
-    """Level, noise and median weight of each mesh; NaN where fewer than half
-    the pixels have weight."""
+def _meshes_f32(image, weight, size, need_scale, n_threads):
+    """Fast float32 mesh statistics using per-thread buffers, radix sort, and
+    3-way quickselect for median weight."""
     ny, nx = image.shape
     my, mx = (ny - 1) // size + 1, (nx - 1) // size + 1
+    total = my * mx
     level = np.full((my, mx), np.nan)
     noise = np.full((my, mx), np.nan)
     typical = np.full((my, mx), np.nan)
-    for k in prange(my * mx):
-        j, i = k // mx, k % mx
-        a = image[j * size:(j + 1) * size, i * size:(i + 1) * size]
-        w = weight[j * size:(j + 1) * size, i * size:(i + 1) * size]
-        good, weights = np.empty(a.size), np.empty(a.size)
-        n = 0
-        for r in range(a.shape[0]):
-            for c in range(a.shape[1]):
-                if w[r, c] > 0 and np.isfinite(a[r, c]):
-                    good[n] = a[r, c]
-                    weights[n] = w[r, c]
-                    n += 1
-        if 2 * n >= a.size and n > 1:
-            level[j, i], noise[j, i] = _mode(good[:n])
-            typical[j, i] = np.median(weights[:n])
+    n_workers = min(n_threads, max(total, 1))
+    cap = size * size
+    for tid in prange(n_workers):
+        good = np.empty(cap, np.float32)
+        keys = np.empty(cap, np.uint32)
+        tmp = np.empty(cap, np.uint32)
+        c0 = np.empty(2048, np.int32)
+        c1 = np.empty(2048, np.int32)
+        c2 = np.empty(1024, np.int32)
+        weights = np.empty(cap if need_scale else 1, np.float32)
+        for k in range(tid, total, n_workers):
+            j, i = k // mx, k % mx
+            y0 = j * size
+            y1 = min(y0 + size, ny)
+            x0 = i * size
+            x1 = min(x0 + size, nx)
+            cell_size = (y1 - y0) * (x1 - x0)
+            n = 0
+            if need_scale:
+                w_min = np.float32(np.inf)
+                w_max = np.float32(-np.inf)
+                for r in range(y0, y1):
+                    for c in range(x0, x1):
+                        wv = weight[r, c]
+                        av = image[r, c]
+                        if wv > 0.0 and np.isfinite(av):
+                            good[n] = av
+                            weights[n] = wv
+                            if wv < w_min:
+                                w_min = wv
+                            if wv > w_max:
+                                w_max = wv
+                            n += 1
+            else:
+                for r in range(y0, y1):
+                    for c in range(x0, x1):
+                        av = image[r, c]
+                        if weight[r, c] > 0.0 and np.isfinite(av):
+                            good[n] = av
+                            n += 1
+            if 2 * n >= cell_size and n > 1:
+                if n >= 512:
+                    _radix_sort_f32_inplace(good, keys, tmp, c0, c1, c2, n)
+                else:
+                    good[:n].sort()
+                level[j, i], noise[j, i] = _mode_sorted(good, n)
+                if need_scale:
+                    if w_min == w_max:
+                        typical[j, i] = float(w_min)
+                    else:
+                        typical[j, i] = _median_3way(weights, n)
     return level, noise, typical
+
+
+@njit(cache=True, parallel=True)
+def _meshes_generic(image, weight, size, need_scale, n_threads):
+    """Fallback mesh statistics for non-float32 arrays."""
+    ny, nx = image.shape
+    my, mx = (ny - 1) // size + 1, (nx - 1) // size + 1
+    total = my * mx
+    level = np.full((my, mx), np.nan)
+    noise = np.full((my, mx), np.nan)
+    typical = np.full((my, mx), np.nan)
+    n_workers = min(n_threads, max(total, 1))
+    cap = size * size
+    for tid in prange(n_workers):
+        good = np.empty(cap, np.float64)
+        weights = np.empty(cap if need_scale else 1, np.float64)
+        for k in range(tid, total, n_workers):
+            j, i = k // mx, k % mx
+            y0 = j * size
+            y1 = min(y0 + size, ny)
+            x0 = i * size
+            x1 = min(x0 + size, nx)
+            cell_size = (y1 - y0) * (x1 - x0)
+            n = 0
+            if need_scale:
+                w_min = np.inf
+                w_max = -np.inf
+                for r in range(y0, y1):
+                    for c in range(x0, x1):
+                        wv = weight[r, c]
+                        av = image[r, c]
+                        if wv > 0.0 and np.isfinite(av):
+                            good[n] = av
+                            weights[n] = wv
+                            if wv < w_min:
+                                w_min = wv
+                            if wv > w_max:
+                                w_max = wv
+                            n += 1
+            else:
+                for r in range(y0, y1):
+                    for c in range(x0, x1):
+                        av = image[r, c]
+                        if weight[r, c] > 0.0 and np.isfinite(av):
+                            good[n] = av
+                            n += 1
+            if 2 * n >= cell_size and n > 1:
+                good[:n].sort()
+                level[j, i], noise[j, i] = _mode_sorted(good, n)
+                if need_scale:
+                    if w_min == w_max:
+                        typical[j, i] = w_min
+                    else:
+                        typical[j, i] = _median_3way(weights, n)
+    return level, noise, typical
+
+
+def _meshes(image, weight, size, need_scale=True):
+    """Level, noise and median weight of each mesh; NaN where fewer than half
+    the pixels have weight."""
+    n_threads = max(int(get_num_threads()), 1)
+    if image.dtype == np.float32 and weight.dtype == np.float32:
+        return _meshes_f32(image, weight, size, need_scale, n_threads)
+    return _meshes_generic(image, weight, size, need_scale, n_threads)
 
 
 def _prepare_mesh(mesh, width):
@@ -128,24 +421,81 @@ def _prepare_mesh(mesh, width):
     return median_filter(mesh, size=width, mode="nearest")
 
 
+@njit(cache=True, parallel=True)
+def _eval_spline_x_f32(coeffs, x_starts, x_stops, dx, out):
+    """Evaluate 1D cubic spline along axis 1 directly into float32 ``out``."""
+    ny = out.shape[0]
+    nseg = len(x_starts)
+    for y in prange(ny):
+        for s in range(nseg):
+            c0 = coeffs[y, s, 0]
+            c1 = coeffs[y, s, 1]
+            c2 = coeffs[y, s, 2]
+            c3 = coeffs[y, s, 3]
+            xs = x_starts[s]
+            xe = x_stops[s]
+            for x in range(xs, xe):
+                d = dx[x]
+                out[y, x] = np.float32(((c0 * d + c1) * d + c2) * d + c3)
+
+
+@njit(cache=True, parallel=True)
+def _repeat_col_f32(col, out):
+    ny, nx = out.shape
+    for y in prange(ny):
+        v = np.float32(col[y])
+        for x in range(nx):
+            out[y, x] = v
+
+
 def _eval_smooth_mesh(mesh, size, shape):
     """Evaluate a prepared mesh (or None) on ``shape`` with natural cubic splines."""
     if mesh is None:
         return np.zeros(shape, np.float32)
-    out = mesh
-    for axis, n in enumerate(shape):
-        nodes = (np.arange(mesh.shape[axis]) + 0.5) * size - 0.5
-        if len(nodes) > 1:
-            out = CubicSpline(nodes, out, axis=axis, bc_type="natural")(np.arange(n))
-        else:
-            out = np.repeat(out, n, axis=axis)
-    return out.astype(np.float32)
+    ny, nx = shape
+    my, mx = mesh.shape
+    nodes_y = (np.arange(my) + 0.5) * size - 0.5
+    if my > 1:
+        col_eval = CubicSpline(nodes_y, mesh, axis=0, bc_type="natural")(np.arange(ny))
+    else:
+        col_eval = np.repeat(mesh, ny, axis=0)
+    out = np.empty((ny, nx), np.float32)
+    if mx == 1:
+        _repeat_col_f32(np.ascontiguousarray(col_eval[:, 0], np.float64), out)
+        return out
+    nodes_x = (np.arange(mx) + 0.5) * size - 0.5
+    cs = CubicSpline(nodes_x, col_eval.T, axis=0, bc_type="natural")
+    # cs.c has shape (4, mx - 1, ny); reorder to (ny, mx - 1, 4) for cache locality.
+    coeffs = np.ascontiguousarray(np.transpose(cs.c, (2, 1, 0)))
+    xs = np.arange(nx, dtype=np.float64)
+    nseg = mx - 1
+    seg = np.clip(np.searchsorted(nodes_x, xs, side="right") - 1, 0, nseg - 1)
+    dx = xs - nodes_x[seg]
+    x_starts = np.searchsorted(seg, np.arange(nseg), side="left").astype(np.int64)
+    x_stops = np.searchsorted(seg, np.arange(nseg), side="right").astype(np.int64)
+    _eval_spline_x_f32(coeffs, x_starts, x_stops, dx, out)
+    return out
 
 
 def _smooth_map(mesh, size, shape, width):
     """A mesh's map: empty meshes take the mean of the nearest filled ones, a median filter of
     ``width`` meshes, natural cubic splines between the meshes' centres."""
     return _eval_smooth_mesh(_prepare_mesh(mesh, width), size, shape)
+
+
+def _sky(image, weight, size, width=3, need_scale=True):
+    level, noise, typical = _meshes(image, weight, size, need_scale=need_scale)
+    if need_scale:
+        ratio = noise ** 2 * typical
+        ratio = ratio[np.isfinite(ratio) & (ratio > 0)]
+        scale = float(np.median(ratio)) if ratio.size else 1.0
+    else:
+        scale = 1.0
+    return (
+        _smooth_map(level, size, image.shape, width),
+        _smooth_map(noise, size, image.shape, width),
+        scale,
+    )
 
 
 def sky(image, weight, size, width=3):
@@ -171,14 +521,7 @@ def sky(image, weight, size, width=3):
     scale : float
         ``scale / weight`` is the noise variance: the weight's missing factor.
     """
-    level, noise, typical = _meshes(image, weight, size)
-    ratio = noise ** 2 * typical
-    ratio = ratio[np.isfinite(ratio) & (ratio > 0)]
-    return (
-        _smooth_map(level, size, image.shape, width),
-        _smooth_map(noise, size, image.shape, width),
-        float(np.median(ratio)) if ratio.size else 1.0,
-    )
+    return _sky(image, weight, size, width, need_scale=True)
 
 
 # --------------------------------------------------------------------------- #
