@@ -29,7 +29,6 @@ from numba import get_num_threads, njit, prange
 from scipy.interpolate import CubicSpline
 from scipy.ndimage import median_filter
 from scipy.signal import oaconvolve
-from scipy.spatial import cKDTree
 
 # How far a peak must stand above its saddle to be an object, in sigma of the
 # filtered noise.
@@ -799,6 +798,245 @@ def smooth(image, var, kernel):
 # Footprints
 # --------------------------------------------------------------------------- #
 
+@njit(cache=True, parallel=True)
+def _extract_above_f32(filt, noise, nsigma):
+    """Extract flat indices and values of pixels with ``noise > 0`` and
+    ``filt > float32(nsigma) * float32(noise)`` in ascending flat order."""
+    ny, nx = filt.shape
+    ns = np.float32(nsigma)
+    counts = np.empty(ny, np.int64)
+    for y in prange(ny):
+        cnt = np.int64(0)
+        for x in range(nx):
+            nv = noise[y, x]
+            if np.isfinite(nv) and nv > 0.0:
+                nf = np.float32(nv)
+                if filt[y, x] > ns * nf:
+                    cnt += 1
+        counts[y] = cnt
+    offsets = np.empty(ny + 1, np.int64)
+    total = np.int64(0)
+    for y in range(ny):
+        offsets[y] = total
+        total += counts[y]
+    offsets[ny] = total
+    above_idx = np.empty(total, np.int64)
+    above_val = np.empty(total, np.float32)
+    nx_i = np.int64(nx)
+    for y in prange(ny):
+        pos = offsets[y]
+        if pos == offsets[y + 1]:
+            continue
+        row_base = np.int64(y) * nx_i
+        for x in range(nx):
+            nv = noise[y, x]
+            if np.isfinite(nv) and nv > 0.0:
+                nf = np.float32(nv)
+                fv = filt[y, x]
+                if fv > ns * nf:
+                    above_idx[pos] = row_base + x
+                    above_val[pos] = fv
+                    pos += 1
+    return above_idx, above_val
+
+
+@njit(cache=True, parallel=True)
+def _extract_above_generic(filt, noise, nsigma):
+    """Generic extractor for non-float32 filtered arrays."""
+    ny, nx = filt.shape
+    counts = np.empty(ny, np.int64)
+    for y in prange(ny):
+        cnt = np.int64(0)
+        for x in range(nx):
+            nv = noise[y, x]
+            if np.isfinite(nv) and nv > 0.0:
+                nf = float(np.float32(nv))
+                if filt[y, x] > nsigma * nf:
+                    cnt += 1
+        counts[y] = cnt
+    offsets = np.empty(ny + 1, np.int64)
+    total = np.int64(0)
+    for y in range(ny):
+        offsets[y] = total
+        total += counts[y]
+    offsets[ny] = total
+    above_idx = np.empty(total, np.int64)
+    above_val = np.empty(total, np.float64)
+    nx_i = np.int64(nx)
+    for y in prange(ny):
+        pos = offsets[y]
+        if pos == offsets[y + 1]:
+            continue
+        row_base = np.int64(y) * nx_i
+        for x in range(nx):
+            nv = noise[y, x]
+            if np.isfinite(nv) and nv > 0.0:
+                nf = float(np.float32(nv))
+                fv = filt[y, x]
+                if fv > nsigma * nf:
+                    above_idx[pos] = row_base + x
+                    above_val[pos] = fv
+                    pos += 1
+    return above_idx, above_val
+
+
+@njit(cache=True, parallel=True)
+def _radix_sort_desc_f32_idx(vals, idx, n_threads):
+    """Stable parallel 3-pass LSD radix sort returning ``idx`` ordered by
+    descending finite float32 ``vals``."""
+    n = len(vals)
+    P = min(n_threads, max(n // 4096, 1))
+    uview = vals.view(np.uint32)
+    keys0 = np.empty(n, np.uint32)
+    keys1 = np.empty(n, np.uint32)
+    idx1 = np.empty(n, np.int64)
+    idx0 = idx
+
+    starts = np.empty(P + 1, np.int64)
+    for t in range(P):
+        starts[t] = (n * t) // P
+    starts[P] = n
+
+    mask11 = np.uint32(0x7FF)
+    sign_bit = np.uint32(0x80000000)
+    flip_pos = np.uint32(0x7FFFFFFF)
+    h0 = np.zeros((P, 2048), np.int64)
+
+    # Pass 0: build descending uint32 keys and per-thread histograms for bits 0..10.
+    for t in prange(P):
+        s, e = starts[t], starts[t + 1]
+        for i in range(s, e):
+            u = uview[i]
+            if u == sign_bit:
+                u = np.uint32(0)
+            k = (u ^ flip_pos) if (u < sign_bit) else u
+            keys0[i] = k
+            h0[t, k & mask11] += 1
+
+    do0 = True
+    tot = np.int64(0)
+    for b in range(2048):
+        bsum = np.int64(0)
+        for t in range(P):
+            c = h0[t, b]
+            h0[t, b] = tot
+            tot += c
+            bsum += c
+        if bsum == n:
+            do0 = False
+
+    src_is_0 = True
+    if do0:
+        for t in prange(P):
+            s, e = starts[t], starts[t + 1]
+            for i in range(s, e):
+                k = keys0[i]
+                b = k & mask11
+                pos = h0[t, b]
+                keys1[pos] = k
+                idx1[pos] = idx0[i]
+                h0[t, b] = pos + 1
+        src_is_0 = False
+
+    # Pass 1: bits 11..21 (histogram computed on the post-pass-0 layout).
+    h1 = np.zeros((P, 2048), np.int64)
+    if src_is_0:
+        for t in prange(P):
+            s, e = starts[t], starts[t + 1]
+            for i in range(s, e):
+                h1[t, (keys0[i] >> np.uint32(11)) & mask11] += 1
+    else:
+        for t in prange(P):
+            s, e = starts[t], starts[t + 1]
+            for i in range(s, e):
+                h1[t, (keys1[i] >> np.uint32(11)) & mask11] += 1
+
+    do1 = True
+    tot = np.int64(0)
+    for b in range(2048):
+        bsum = np.int64(0)
+        for t in range(P):
+            c = h1[t, b]
+            h1[t, b] = tot
+            tot += c
+            bsum += c
+        if bsum == n:
+            do1 = False
+
+    if do1:
+        if src_is_0:
+            for t in prange(P):
+                s, e = starts[t], starts[t + 1]
+                for i in range(s, e):
+                    k = keys0[i]
+                    b = (k >> np.uint32(11)) & mask11
+                    pos = h1[t, b]
+                    keys1[pos] = k
+                    idx1[pos] = idx0[i]
+                    h1[t, b] = pos + 1
+            src_is_0 = False
+        else:
+            for t in prange(P):
+                s, e = starts[t], starts[t + 1]
+                for i in range(s, e):
+                    k = keys1[i]
+                    b = (k >> np.uint32(11)) & mask11
+                    pos = h1[t, b]
+                    keys0[pos] = k
+                    idx0[pos] = idx1[i]
+                    h1[t, b] = pos + 1
+            src_is_0 = True
+
+    # Pass 2: bits 22..31 (histogram computed on the post-pass-1 layout).
+    h2 = np.zeros((P, 1024), np.int64)
+    if src_is_0:
+        for t in prange(P):
+            s, e = starts[t], starts[t + 1]
+            for i in range(s, e):
+                h2[t, keys0[i] >> np.uint32(22)] += 1
+    else:
+        for t in prange(P):
+            s, e = starts[t], starts[t + 1]
+            for i in range(s, e):
+                h2[t, keys1[i] >> np.uint32(22)] += 1
+
+    do2 = True
+    tot = np.int64(0)
+    for b in range(1024):
+        bsum = np.int64(0)
+        for t in range(P):
+            c = h2[t, b]
+            h2[t, b] = tot
+            tot += c
+            bsum += c
+        if bsum == n:
+            do2 = False
+
+    if do2:
+        if src_is_0:
+            for t in prange(P):
+                s, e = starts[t], starts[t + 1]
+                for i in range(s, e):
+                    k = keys0[i]
+                    b = k >> np.uint32(22)
+                    pos = h2[t, b]
+                    idx1[pos] = idx0[i]
+                    h2[t, b] = pos + 1
+            src_is_0 = False
+        else:
+            for t in prange(P):
+                s, e = starts[t], starts[t + 1]
+                for i in range(s, e):
+                    k = keys1[i]
+                    b = k >> np.uint32(22)
+                    pos = h2[t, b]
+                    idx0[pos] = idx1[i]
+                    h2[t, b] = pos + 1
+            src_is_0 = True
+
+    return idx0 if src_is_0 else idx1
+
+
 @njit(cache=True)
 def _find(parent, x):
     while parent[x] != x:
@@ -808,83 +1046,435 @@ def _find(parent, x):
 
 
 @njit(cache=True)
-def _flood(filt, noise, order, depth, minarea):
-    """Labels of :func:`segment`; ``order`` holds the flat indices of the pixels
-    above threshold, brightest first."""
-    ny, nx = filt.shape
-    labels = np.zeros((ny, nx), np.int32)
+def _flood_sub(
+    filt_flat, noise_flat, lab_flat, sub_order, ny, nx, depth, minarea,
+    out_peaks, out_host, out_off,
+):
+    """Flood an isolated set of pixels ``sub_order`` (sorted brightest first)
+    and write pre-rank labels ``out_off + 1..n_kept`` into ``lab_flat``."""
+    m_ord = len(sub_order)
+    if m_ord == 0:
+        return 0
     cap = 1024
     peak = np.empty(cap, np.int64)
-    obj = np.empty(cap, np.int32)     # object that absorbed this one
-    group = np.empty(cap, np.int32)   # connected group, named by its highest peak
+    peak_val = np.empty(cap, filt_flat.dtype)
+    peak_dn = np.empty(cap, np.float64)
+    obj = np.empty(cap, np.int32)
+    group = np.empty(cap, np.int32)
     n = 0
     near = np.empty(8, np.int32)
-    light = np.empty(8, filt.dtype)
-    for p in order:
-        y, x = p // nx, p % nx
-        value = filt[y, x]
-        best, brightest, m = -1, -np.inf, 0
+    light = np.empty(8, filt_flat.dtype)
+    nx_i = np.int64(nx)
+    ny_m1 = ny - 1
+    nx_m1 = nx - 1
+
+    for idx in range(m_ord):
+        p = sub_order[idx]
+        y = p // nx_i
+        x = p - y * nx_i
+
+        # Fast path for interior pixels: single-label neighbours need no
+        # union-find, no filt reads, and no merge checks.
+        if 0 < y < ny_m1 and 0 < x < nx_m1:
+            l0 = lab_flat[p - nx_i - 1]
+            l1 = lab_flat[p - nx_i]
+            l2 = lab_flat[p - nx_i + 1]
+            l3 = lab_flat[p - 1]
+            l4 = lab_flat[p + 1]
+            l5 = lab_flat[p + nx_i - 1]
+            l6 = lab_flat[p + nx_i]
+            l7 = lab_flat[p + nx_i + 1]
+            first_lab = np.int32(0)
+            same = True
+            if l0 > 0:
+                first_lab = l0
+            if l1 > 0:
+                if first_lab == 0:
+                    first_lab = l1
+                elif l1 != first_lab:
+                    same = False
+            if l2 > 0:
+                if first_lab == 0:
+                    first_lab = l2
+                elif l2 != first_lab:
+                    same = False
+            if l3 > 0:
+                if first_lab == 0:
+                    first_lab = l3
+                elif l3 != first_lab:
+                    same = False
+            if l4 > 0:
+                if first_lab == 0:
+                    first_lab = l4
+                elif l4 != first_lab:
+                    same = False
+            if l5 > 0:
+                if first_lab == 0:
+                    first_lab = l5
+                elif l5 != first_lab:
+                    same = False
+            if l6 > 0:
+                if first_lab == 0:
+                    first_lab = l6
+                elif l6 != first_lab:
+                    same = False
+            if l7 > 0:
+                if first_lab == 0:
+                    first_lab = l7
+                elif l7 != first_lab:
+                    same = False
+
+            if first_lab == 0:
+                if n == cap:
+                    new_cap = cap * 2
+                    p2 = np.empty(new_cap, np.int64)
+                    pv2 = np.empty(new_cap, filt_flat.dtype)
+                    pd2 = np.empty(new_cap, np.float64)
+                    o2 = np.empty(new_cap, np.int32)
+                    g2 = np.empty(new_cap, np.int32)
+                    p2[:cap] = peak
+                    pv2[:cap] = peak_val
+                    pd2[:cap] = peak_dn
+                    o2[:cap] = obj
+                    g2[:cap] = group
+                    peak, peak_val, peak_dn, obj, group = p2, pv2, pd2, o2, g2
+                    cap = new_cap
+                peak[n] = p
+                peak_val[n] = filt_flat[p]
+                peak_dn[n] = depth * float(noise_flat[p])
+                obj[n] = n
+                group[n] = n
+                n += 1
+                lab_flat[p] = n
+                continue
+            if same:
+                lab_flat[p] = first_lab
+                continue
+
+        # General path: border pixel or meeting of distinct raw labels.
+        value = filt_flat[p]
+        best = np.int32(-1)
+        brightest = -np.inf
+        m = 0
         for dy in range(-1, 2):
+            yy = y + dy
+            if yy < 0 or yy >= ny:
+                continue
+            row_off = yy * nx_i
             for dx in range(-1, 2):
-                yy, xx = y + dy, x + dx
-                if (dy == 0 and dx == 0) or yy < 0 or xx < 0 or yy >= ny or xx >= nx:
+                if dy == 0 and dx == 0:
                     continue
-                lab = labels[yy, xx]
-                if lab == 0:
+                xx = x + dx
+                if xx < 0 or xx >= nx:
+                    continue
+                q = row_off + xx
+                lab = lab_flat[q]
+                if lab <= 0:
                     continue
                 o = _find(obj, lab - 1)
-                near[m], light[m] = o, filt[yy, xx]
+                fv = filt_flat[q]
+                near[m] = o
+                light[m] = fv
                 m += 1
-                if filt[yy, xx] > brightest:
-                    brightest, best = filt[yy, xx], o
+                if fv > brightest:
+                    brightest = fv
+                    best = o
         if m == 0:
             if n == cap:
-                cap *= 2
-                peak = np.append(peak, np.empty(cap // 2, np.int64))
-                obj = np.append(obj, np.empty(cap // 2, np.int32))
-                group = np.append(group, np.empty(cap // 2, np.int32))
-            peak[n], obj[n], group[n] = p, n, n
+                new_cap = cap * 2
+                p2 = np.empty(new_cap, np.int64)
+                pv2 = np.empty(new_cap, filt_flat.dtype)
+                pd2 = np.empty(new_cap, np.float64)
+                o2 = np.empty(new_cap, np.int32)
+                g2 = np.empty(new_cap, np.int32)
+                p2[:cap] = peak
+                pv2[:cap] = peak_val
+                pd2[:cap] = peak_dn
+                o2[:cap] = obj
+                g2[:cap] = group
+                peak, peak_val, peak_dn, obj, group = p2, pv2, pd2, o2, g2
+                cap = new_cap
+            peak[n] = p
+            peak_val[n] = value
+            peak_dn[n] = depth * float(noise_flat[p])
+            obj[n] = n
+            group[n] = n
             n += 1
-            labels[y, x] = n
+            lab_flat[p] = n
             continue
-        # Of the groups that meet here the one with the highest peak, and its
-        # brightest pixel's object.
-        top, j = _find(group, near[0]), 0
+        top = _find(group, near[0])
+        j = 0
         for k in range(1, m):
             g = _find(group, near[k])
             if g < top or (g == top and light[k] > light[j]):
-                top, j = g, k
-        host = near[j]
+                top = g
+                j = k
+        host_o = near[j]
         for k in range(m):
             g = _find(group, near[k])
             if g == top:
                 continue
-            high = filt.flat[peak[g]]
-            if high - value < depth * noise.flat[peak[g]]:
-                obj[g] = _find(obj, host)
+            if peak_val[g] - value < peak_dn[g]:
+                obj[g] = _find(obj, host_o)
             group[g] = top
-        labels[y, x] = _find(obj, best) + 1
+        lab_flat[p] = _find(obj, best) + 1
+
+    # Compress all union-find chains once so lookups are O(1).
+    for i in range(n):
+        obj[i] = _find(obj, i)
     area = np.zeros(n, np.int64)
-    for p in order:
-        o = _find(obj, labels.flat[p] - 1)
-        labels.flat[p] = o + 1
-        area[o] += 1
-    # Number the objects down the image, as they are read.
+    for idx in range(m_ord):
+        p = sub_order[idx]
+        area[obj[lab_flat[p] - 1]] += 1
     number = np.zeros(n + 1, np.int32)
-    keep = [i for i in range(n) if obj[i] == i and area[i] >= minarea]
-    peaks = np.empty(len(keep), np.int64)
-    for k, i in enumerate(keep):
-        peaks[k] = peak[i]
-    rank = np.argsort(peaks)
-    for new, k in enumerate(rank):
-        number[keep[k] + 1] = new + 1
-    # The brightest object of the connected group each belongs to, itself if so.
-    host = np.empty(len(keep), np.int64)
-    for new, k in enumerate(rank):
-        host[new] = number[_find(obj, _find(group, keep[k])) + 1] - 1
-    for p in order:
-        labels.flat[p] = number[labels.flat[p]]
-    return labels, peaks[rank], host
+    n_kept = 0
+    for i in range(n):
+        if obj[i] == i and area[i] >= minarea:
+            n_kept += 1
+            number[i + 1] = n_kept
+    lut = np.zeros(n + 1, np.int32)
+    for i in range(n):
+        nb = number[obj[i] + 1]
+        lut[i + 1] = (out_off + nb) if nb > 0 else np.int32(0)
+    for idx in range(m_ord):
+        p = sub_order[idx]
+        lab_flat[p] = lut[lab_flat[p]]
+    k = 0
+    for i in range(n):
+        if obj[i] == i and area[i] >= minarea:
+            out_peaks[out_off + k] = peak[i]
+            h_loc = number[obj[_find(group, i)] + 1] - 1
+            out_host[out_off + k] = (out_off + h_loc) if h_loc >= 0 else np.int64(-1)
+            k += 1
+    return n_kept
+
+
+@njit(cache=True, parallel=True)
+def _flood_single(filt, noise, order, depth, minarea):
+    """Single-band fast flood."""
+    ny, nx = filt.shape
+    labels = np.empty((ny, nx), np.int32)
+    for y in prange(ny):
+        for x in range(nx):
+            labels[y, x] = 0
+    m_ord = len(order)
+    if m_ord == 0:
+        return labels, np.empty(0, np.int64), np.empty(0, np.int64)
+    max_kept = m_ord // max(minarea, 1) + 1
+    peaks = np.empty(max_kept, np.int64)
+    host_raw = np.empty(max_kept, np.int64)
+    lab_flat = labels.ravel()
+    n_kept = _flood_sub(
+        filt.ravel(), noise.ravel(), lab_flat, order, ny, nx,
+        depth, minarea, peaks, host_raw, np.int32(0),
+    )
+    if n_kept == 0:
+        return labels, np.empty(0, np.int64), np.empty(0, np.int64)
+    p_kept = peaks[:n_kept]
+    rank = np.argsort(p_kept)
+    remap = np.zeros(n_kept + 1, np.int32)
+    inv0 = np.empty(n_kept, np.int64)
+    for new in range(n_kept):
+        old_k = rank[new]
+        remap[old_k + 1] = new + 1
+        inv0[old_k] = new
+    host = np.empty(n_kept, np.int64)
+    for new in range(n_kept):
+        h = host_raw[rank[new]]
+        host[new] = inv0[h] if h >= 0 else np.int64(-1)
+    for idx in prange(m_ord):
+        p = order[idx]
+        lab_flat[p] = remap[lab_flat[p]]
+    return labels, p_kept[rank], host
+
+
+@njit(cache=True, parallel=True)
+def _flood_parallel(filt, noise, order, depth, minarea, n_threads):
+    """Exact parallel band flood: isolates 8-connected components crossing
+    horizontal band seams via a tiny BFS, floods all bands independently in
+    parallel, and renumbers peaks globally."""
+    ny, nx = filt.shape
+    labels = np.empty((ny, nx), np.int32)
+    for y in prange(ny):
+        for x in range(nx):
+            labels[y, x] = 0
+    m_ord = len(order)
+    if m_ord == 0:
+        return labels, np.empty(0, np.int64), np.empty(0, np.int64)
+
+    lab_flat = labels.ravel()
+    for idx in prange(m_ord):
+        lab_flat[order[idx]] = -1
+
+    P = n_threads
+    y_cuts = np.empty(P + 1, np.int64)
+    for b in range(P):
+        y_cuts[b] = (ny * b) // P
+    y_cuts[P] = ny
+    nx_i = np.int64(nx)
+
+    # Mark every 8-connected component touching a seam row with -2.
+    queue = np.empty(m_ord, np.int64)
+    q_head = np.int64(0)
+    q_tail = np.int64(0)
+    for b in range(1, P):
+        sy = y_cuts[b]
+        row_off = sy * nx_i
+        for x in range(nx):
+            p = row_off + x
+            if lab_flat[p] == -1:
+                lab_flat[p] = -2
+                queue[q_tail] = p
+                q_tail += 1
+    while q_head < q_tail:
+        p = queue[q_head]
+        q_head += 1
+        y = p // nx_i
+        x = p - y * nx_i
+        for dy in range(-1, 2):
+            yy = y + dy
+            if yy < 0 or yy >= ny:
+                continue
+            r_off = yy * nx_i
+            for dx in range(-1, 2):
+                if dy == 0 and dx == 0:
+                    continue
+                xx = x + dx
+                if xx < 0 or xx >= nx:
+                    continue
+                q = r_off + xx
+                if lab_flat[q] == -1:
+                    lab_flat[q] = -2
+                    queue[q_tail] = q
+                    q_tail += 1
+
+    # Stable parallel partition of `order` into P bands + 1 seam bucket.
+    n_tasks = P + 1
+    c_starts = np.empty(P + 1, np.int64)
+    for t in range(P):
+        c_starts[t] = (m_ord * t) // P
+    c_starts[P] = m_ord
+    counts = np.zeros((P, n_tasks), np.int64)
+    for t in prange(P):
+        s, e = c_starts[t], c_starts[t + 1]
+        for i in range(s, e):
+            p = order[i]
+            if lab_flat[p] == -2:
+                b = P
+            else:
+                y = p // nx_i
+                b = (y * P) // ny
+                while b + 1 < P and y >= y_cuts[b + 1]:
+                    b += 1
+                while b > 0 and y < y_cuts[b]:
+                    b -= 1
+            counts[t, b] += 1
+
+    part_starts = np.empty(n_tasks + 1, np.int64)
+    tot = np.int64(0)
+    for b in range(n_tasks):
+        part_starts[b] = tot
+        for t in range(P):
+            c = counts[t, b]
+            counts[t, b] = tot
+            tot += c
+    part_starts[n_tasks] = tot
+
+    part_order = np.empty(m_ord, np.int64)
+    for t in prange(P):
+        s, e = c_starts[t], c_starts[t + 1]
+        for i in range(s, e):
+            p = order[i]
+            if lab_flat[p] == -2:
+                b = P
+            else:
+                y = p // nx_i
+                b = (y * P) // ny
+                while b + 1 < P and y >= y_cuts[b + 1]:
+                    b += 1
+                while b > 0 and y < y_cuts[b]:
+                    b -= 1
+            pos = counts[t, b]
+            part_order[pos] = p
+            counts[t, b] = pos + 1
+
+    # Allocate disjoint pre-rank output slots for every task.
+    step_div = max(minarea, 1)
+    out_off = np.empty(n_tasks + 1, np.int32)
+    off_acc = np.int32(0)
+    for task in range(n_tasks):
+        out_off[task] = off_acc
+        m_t = part_starts[task + 1] - part_starts[task]
+        if m_t > 0:
+            off_acc += np.int32(m_t // step_div + 1)
+    out_off[n_tasks] = off_acc
+
+    all_peaks = np.empty(off_acc, np.int64)
+    all_host = np.empty(off_acc, np.int64)
+    task_nkept = np.empty(n_tasks, np.int32)
+    filt_flat = filt.ravel()
+    noise_flat = noise.ravel()
+
+    # Run all P bands + seam task in parallel (8-disconnected pixel sets).
+    for task in prange(n_tasks):
+        s = part_starts[task]
+        e = part_starts[task + 1]
+        task_nkept[task] = _flood_sub(
+            filt_flat, noise_flat, lab_flat, part_order[s:e],
+            ny, nx, depth, minarea, all_peaks, all_host, out_off[task],
+        )
+
+    total_kept = np.int64(0)
+    for task in range(n_tasks):
+        total_kept += task_nkept[task]
+    if total_kept == 0:
+        return labels, np.empty(0, np.int64), np.empty(0, np.int64)
+
+    c_peaks = np.empty(total_kept, np.int64)
+    c_host = np.empty(total_kept, np.int64)
+    c_slot = np.empty(total_kept, np.int32)
+    pos = 0
+    for task in range(n_tasks):
+        base = out_off[task]
+        nk = task_nkept[task]
+        for k in range(nk):
+            sl = base + k
+            c_peaks[pos] = all_peaks[sl]
+            c_host[pos] = all_host[sl]
+            c_slot[pos] = sl
+            pos += 1
+
+    rank = np.argsort(c_peaks)
+    slot_to_new = np.zeros(off_acc + 1, np.int32)
+    slot_to_new0 = np.full(off_acc, -1, np.int64)
+    for new in range(total_kept):
+        sl = c_slot[rank[new]]
+        slot_to_new[sl + 1] = new + 1
+        slot_to_new0[sl] = new
+
+    host = np.empty(total_kept, np.int64)
+    for new in range(total_kept):
+        h = c_host[rank[new]]
+        host[new] = slot_to_new0[h] if h >= 0 else np.int64(-1)
+
+    for idx in prange(m_ord):
+        p = order[idx]
+        lab_flat[p] = slot_to_new[lab_flat[p]]
+
+    return labels, c_peaks[rank], host
+
+
+def _flood(filt, noise, order, depth, minarea):
+    """Labels of :func:`segment`; ``order`` holds the flat indices of the pixels
+    above threshold, brightest first."""
+    n_threads = max(int(get_num_threads()), 1)
+    filt_c = np.ascontiguousarray(filt)
+    noise_c = np.ascontiguousarray(noise)
+    if n_threads > 1 and len(order) >= 65536 and filt_c.shape[0] >= 64 * n_threads:
+        return _flood_parallel(
+            filt_c, noise_c, order, float(depth), int(minarea), n_threads
+        )
+    return _flood_single(filt_c, noise_c, order, float(depth), int(minarea))
 
 
 def segment(filt, noise, nsigma, depth=DEPTH, minarea=MIN_AREA):
@@ -908,50 +1498,312 @@ def segment(filt, noise, nsigma, depth=DEPTH, minarea=MIN_AREA):
     host : numpy.ndarray
         Index of the brightest object connected to each, its own if that is it.
     """
-    noise = np.where(np.isfinite(noise) & (noise > 0), noise, 0).astype(np.float32)
-    above = np.flatnonzero((filt > nsigma * noise) & (noise > 0))
-    order = above[np.argsort(-filt.ravel()[above], kind="stable")]
-    labels, peaks, host = _flood(
-        np.ascontiguousarray(filt), noise, order, depth, minarea
-    )
-    return labels, np.column_stack(np.divmod(peaks, filt.shape[1])), host
+    filt_c = np.ascontiguousarray(filt)
+    noise_c = np.ascontiguousarray(noise)
+    n_threads = max(int(get_num_threads()), 1)
+    if filt_c.dtype == np.float32:
+        above_idx, above_val = _extract_above_f32(filt_c, noise_c, float(nsigma))
+        if len(above_idx) >= 4096:
+            order = _radix_sort_desc_f32_idx(above_val, above_idx, n_threads)
+        elif len(above_idx) > 0:
+            order = above_idx[np.argsort(-above_val, kind="stable")]
+        else:
+            order = above_idx
+    else:
+        above_idx, above_val = _extract_above_generic(filt_c, noise_c, float(nsigma))
+        order = (
+            above_idx[np.argsort(-above_val, kind="stable")]
+            if len(above_idx) > 0
+            else above_idx
+        )
+    labels, peaks, host = _flood(filt_c, noise_c, order, depth, minarea)
+    return labels, np.column_stack(np.divmod(peaks, filt_c.shape[1])), host
 
 
 # --------------------------------------------------------------------------- #
 # Noise lifted by the wings of bright objects
 # --------------------------------------------------------------------------- #
 
-@njit(cache=True)
+@njit(cache=True, parallel=True)
+def _moments_weighted_par(labels, weight, n, n_threads):
+    """Parallel per-footprint weighted moments merged via parallel-axis shifts."""
+    ny, nx = labels.shape
+    if n == 0:
+        return np.zeros((0, 6), np.float64)
+    P = min(n_threads, max(ny // 64, 1)) if (ny * nx >= 262144 and n_threads > 1) else 1
+    out_t = np.zeros((P, n, 6), np.float64)
+    first_t = np.full((P, n, 2), -1.0, np.float64)
+    for t in prange(P):
+        y0 = (ny * t) // P
+        y1 = (ny * (t + 1)) // P
+        for y in range(y0, y1):
+            for x in range(nx):
+                k = labels[y, x] - 1
+                if k < 0:
+                    continue
+                fy = first_t[t, k, 0]
+                if fy < 0.0:
+                    first_t[t, k, 0] = y
+                    first_t[t, k, 1] = x
+                    fy = float(y)
+                    fx = float(x)
+                else:
+                    fx = first_t[t, k, 1]
+                dy = y - fy
+                dx = x - fx
+                w = float(weight[y, x])
+                out_t[t, k, 0] += w
+                out_t[t, k, 1] += w * dy
+                out_t[t, k, 2] += w * dx
+                out_t[t, k, 3] += w * dy * dy
+                out_t[t, k, 4] += w * dx * dx
+                out_t[t, k, 5] += w * dx * dy
+
+    out = np.zeros((n, 6), np.float64)
+    for k in prange(n):
+        ref_y = -1.0
+        ref_x = -1.0
+        W = 0.0
+        SY = 0.0
+        SX = 0.0
+        SYY = 0.0
+        SXX = 0.0
+        SXY = 0.0
+        for t in range(P):
+            fy = first_t[t, k, 0]
+            if fy < 0.0:
+                continue
+            fx = first_t[t, k, 1]
+            w = out_t[t, k, 0]
+            sy = out_t[t, k, 1]
+            sx = out_t[t, k, 2]
+            syy = out_t[t, k, 3]
+            sxx = out_t[t, k, 4]
+            sxy = out_t[t, k, 5]
+            if ref_y < 0.0:
+                ref_y, ref_x = fy, fx
+                W, SY, SX, SYY, SXX, SXY = w, sy, sx, syy, sxx, sxy
+            else:
+                oy = fy - ref_y
+                ox = fx - ref_x
+                W += w
+                SY += sy + w * oy
+                SX += sx + w * ox
+                SYY += syy + 2.0 * oy * sy + w * oy * oy
+                SXX += sxx + 2.0 * ox * sx + w * ox * ox
+                SXY += sxy + oy * sx + ox * sy + w * ox * oy
+        out[k, 0] = W
+        my = SY / W
+        mx = SX / W
+        out[k, 1] = my + ref_y
+        out[k, 2] = mx + ref_x
+        out[k, 3] = SYY / W + 1.0 / 12.0 - my * my
+        out[k, 4] = SXX / W + 1.0 / 12.0 - mx * mx
+        out[k, 5] = SXY / W - my * mx
+    return out
+
+
+@njit(cache=True, parallel=True)
+def _moments_ones_par(labels, n, n_threads):
+    """Parallel per-footprint unweighted moments (unit pixel weight)."""
+    ny, nx = labels.shape
+    if n == 0:
+        return np.zeros((0, 6), np.float64)
+    P = min(n_threads, max(ny // 64, 1)) if (ny * nx >= 262144 and n_threads > 1) else 1
+    out_t = np.zeros((P, n, 6), np.float64)
+    first_t = np.full((P, n, 2), -1.0, np.float64)
+    for t in prange(P):
+        y0 = (ny * t) // P
+        y1 = (ny * (t + 1)) // P
+        for y in range(y0, y1):
+            for x in range(nx):
+                k = labels[y, x] - 1
+                if k < 0:
+                    continue
+                fy = first_t[t, k, 0]
+                if fy < 0.0:
+                    first_t[t, k, 0] = y
+                    first_t[t, k, 1] = x
+                    fy = float(y)
+                    fx = float(x)
+                else:
+                    fx = first_t[t, k, 1]
+                dy = y - fy
+                dx = x - fx
+                out_t[t, k, 0] += 1.0
+                out_t[t, k, 1] += dy
+                out_t[t, k, 2] += dx
+                out_t[t, k, 3] += dy * dy
+                out_t[t, k, 4] += dx * dx
+                out_t[t, k, 5] += dx * dy
+
+    out = np.zeros((n, 6), np.float64)
+    for k in prange(n):
+        ref_y = -1.0
+        ref_x = -1.0
+        W = 0.0
+        SY = 0.0
+        SX = 0.0
+        SYY = 0.0
+        SXX = 0.0
+        SXY = 0.0
+        for t in range(P):
+            fy = first_t[t, k, 0]
+            if fy < 0.0:
+                continue
+            fx = first_t[t, k, 1]
+            w = out_t[t, k, 0]
+            sy = out_t[t, k, 1]
+            sx = out_t[t, k, 2]
+            syy = out_t[t, k, 3]
+            sxx = out_t[t, k, 4]
+            sxy = out_t[t, k, 5]
+            if ref_y < 0.0:
+                ref_y, ref_x = fy, fx
+                W, SY, SX, SYY, SXX, SXY = w, sy, sx, syy, sxx, sxy
+            else:
+                oy = fy - ref_y
+                ox = fx - ref_x
+                W += w
+                SY += sy + w * oy
+                SX += sx + w * ox
+                SYY += syy + 2.0 * oy * sy + w * oy * oy
+                SXX += sxx + 2.0 * ox * sx + w * ox * ox
+                SXY += sxy + oy * sx + ox * sy + w * ox * oy
+        out[k, 0] = W
+        my = SY / W
+        mx = SX / W
+        out[k, 1] = my + ref_y
+        out[k, 2] = mx + ref_x
+        out[k, 3] = SYY / W + 1.0 / 12.0 - my * my
+        out[k, 4] = SXX / W + 1.0 / 12.0 - mx * mx
+        out[k, 5] = SXY / W - my * mx
+    return out
+
+
 def _moments(labels, weight, n):
     """Of each footprint: the sum of ``weight``, and the centre ``(row, col)``
     and second moments ``(yy, xx, xy)`` it gives."""
-    out = np.zeros((n, 6))
-    first = np.full((n, 2), -1.0)
-    ny, nx = labels.shape
-    for y in range(ny):
-        for x in range(nx):
-            k = labels[y, x] - 1
-            if k < 0:
-                continue
-            m = out[k]
-            if first[k, 0] < 0:
-                first[k] = (y, x)
-            dy, dx = y - first[k, 0], x - first[k, 1]
-            w = weight[y, x]
-            m[0] += w
-            m[1] += w * dy
-            m[2] += w * dx
-            m[3] += w * dy * dy
-            m[4] += w * dx * dx
-            m[5] += w * dx * dy
+    n_threads = max(int(get_num_threads()), 1)
+    return _moments_weighted_par(labels, weight, int(n), n_threads)
+
+
+@njit(cache=True, parallel=True)
+def _wings_grid(
+    ny, nx, peaks, area, cy, cx, yy, xx, xy, height, threshold, beta, min_area, n_threads
+):
+    """Evaluate Moffat wing light at every peak using a parallel uniform spatial grid."""
+    n = len(peaks)
+    out = np.zeros(n, np.float64)
+    if n == 0:
+        return out
+    CELL = 64
+    gy = (ny - 1) // CELL + 1
+    gx = (nx - 1) // CELL + 1
+    ncells = gy * gx
+
+    # Build CSR spatial index over peak coordinates.
+    cell_counts = np.zeros(ncells, np.int32)
+    peak_cell = np.empty(n, np.int32)
     for k in range(n):
-        m = out[k]
-        m[1:] /= m[0]
-        # A pixel is a square, of variance 1/12.
-        m[3] += 1 / 12 - m[1] ** 2
-        m[4] += 1 / 12 - m[2] ** 2
-        m[5] -= m[1] * m[2]
-        m[1:3] += first[k]
+        cy_i = int(peaks[k, 0]) // CELL
+        cx_i = int(peaks[k, 1]) // CELL
+        if cy_i < 0:
+            cy_i = 0
+        elif cy_i >= gy:
+            cy_i = gy - 1
+        if cx_i < 0:
+            cx_i = 0
+        elif cx_i >= gx:
+            cx_i = gx - 1
+        cid = cy_i * gx + cx_i
+        peak_cell[k] = cid
+        cell_counts[cid] += 1
+
+    cell_start = np.empty(ncells + 1, np.int32)
+    tot = np.int32(0)
+    for cid in range(ncells):
+        cell_start[cid] = tot
+        tot += cell_counts[cid]
+    cell_start[ncells] = tot
+
+    cell_fill = cell_start[:-1].copy()
+    cell_ids = np.empty(n, np.int32)
+    for k in range(n):
+        cid = peak_cell[k]
+        pos = cell_fill[cid]
+        cell_ids[pos] = k
+        cell_fill[cid] = pos + 1
+
+    py_arr = np.empty(n, np.float64)
+    px_arr = np.empty(n, np.float64)
+    for k in range(n):
+        py_arr[k] = float(peaks[k, 0])
+        px_arr[k] = float(peaks[k, 1])
+
+    P = min(n_threads, max(n // 256, 1)) if n_threads > 1 else 1
+    local_out = np.zeros((P, n), np.float64)
+    reach_scale = 100.0 ** (0.5 / beta) / np.sqrt(np.pi)
+    inv_beta = 1.0 / beta
+    beta_is_two = beta == 2.0
+
+    for tid in prange(P):
+        for j in range(tid, n, P):
+            aj = area[j]
+            if aj <= min_area:
+                continue
+            yyj = yy[j]
+            xxj = xx[j]
+            xyj = xy[j]
+            det = yyj * xxj - xyj * xyj
+            if det < 1e-3:
+                det = 1e-3
+            hj = height[j]
+            ratio = hj / threshold[j]
+            if ratio < 1.0:
+                ratio = 1.0
+            slope = (np.sqrt(ratio) - 1.0) if beta_is_two else (ratio ** inv_beta - 1.0)
+            r = np.sqrt(aj) * reach_scale * np.sqrt(xxj + yyj) / (det ** 0.25)
+            r2_max = r * r
+            cyj = cy[j]
+            cxj = cx[j]
+
+            y_lo = cyj - r
+            y_hi = cyj + r
+            x_lo = cxj - r
+            x_hi = cxj + r
+            cy_lo = 0 if y_lo <= 0.0 else min(int(np.floor(y_lo)) // CELL, gy - 1)
+            cy_hi = (gy - 1) if y_hi >= ny else max(int(np.floor(y_hi)) // CELL, 0)
+            cx_lo = 0 if x_lo <= 0.0 else min(int(np.floor(x_lo)) // CELL, gx - 1)
+            cx_hi = (gx - 1) if x_hi >= nx else max(int(np.floor(x_hi)) // CELL, 0)
+
+            inv_4det = 1.0 / (4.0 * det)
+            for c_y in range(cy_lo, cy_hi + 1):
+                row_cid = c_y * gx
+                for c_x in range(cx_lo, cx_hi + 1):
+                    cid = row_cid + c_x
+                    s = cell_start[cid]
+                    e = cell_start[cid + 1]
+                    for idx in range(s, e):
+                        k = cell_ids[idx]
+                        if height[k] < hj:
+                            dy = py_arr[k] - cyj
+                            dx = px_arr[k] - cxj
+                            if dy * dy + dx * dx <= r2_max:
+                                r2 = (
+                                    yyj * dx * dx + xxj * dy * dy - 2.0 * xyj * dx * dy
+                                ) * inv_4det
+                                u = 1.0 + slope * r2
+                                if beta_is_two:
+                                    local_out[tid, k] += hj / (u * u)
+                                else:
+                                    local_out[tid, k] += hj * (u ** (-beta))
+
+    for k in prange(n):
+        acc = 0.0
+        for tid in range(P):
+            acc += local_out[tid, k]
+        out[k] = acc
     return out
 
 
@@ -969,27 +1821,17 @@ def wings(labels, peaks, height, threshold, beta=WING_BETA):
     height, threshold : numpy.ndarray
         The filtered image and the threshold at each peak.
     """
-    out = np.zeros(len(peaks))
-    if len(peaks) == 0:
-        return out
-    ones = np.broadcast_to(np.float32(1), labels.shape)
-    area, cy, cx, yy, xx, xy = _moments(labels, ones, len(peaks)).T
-    det = np.maximum(yy * xx - xy ** 2, 1e-3)
-    slope = np.maximum(height / threshold, 1.0) ** (1 / beta) - 1
-    # Out to where the wing is a hundredth of the threshold.
-    reach = np.sqrt(area / np.pi) * 100 ** (0.5 / beta) * np.sqrt(xx + yy) / det ** 0.25
-    tree = cKDTree(peaks)
-    for j in np.flatnonzero(area > MIN_AREA):
-        k = np.array(tree.query_ball_point((cy[j], cx[j]), reach[j]))
-        k = k[height[k] < height[j]] if len(k) else k
-        if len(k) == 0:
-            continue
-        dy, dx = peaks[k, 0] - cy[j], peaks[k, 1] - cx[j]
-        # Squared radius in units of the edge: a filled ellipse has a quarter
-        # of its squared axes as second moments.
-        r2 = (yy[j] * dx * dx + xx[j] * dy * dy - 2 * xy[j] * dx * dy) / (4 * det[j])
-        out[k] += height[j] * (1 + slope[j] * r2) ** -beta
-    return out
+    n = len(peaks)
+    if n == 0:
+        return np.zeros(0)
+    n_threads = max(int(get_num_threads()), 1)
+    mom = _moments_ones_par(labels, n, n_threads)
+    ny, nx = labels.shape
+    return _wings_grid(
+        ny, nx, peaks, mom[:, 0], mom[:, 1], mom[:, 2],
+        mom[:, 3], mom[:, 4], mom[:, 5], height, threshold,
+        float(beta), float(MIN_AREA), n_threads,
+    )
 
 
 # Annulus [pixels] whose median is the light an object stands on.
@@ -997,7 +1839,50 @@ def wings(labels, peaks, height, threshold, beta=WING_BETA):
 RING = 7, 11
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True)
+def _under_par(filt, labels, peaks, host, n_threads):
+    ny, nx = filt.shape
+    n_peaks = len(peaks)
+    most = np.zeros(n_peaks)
+    level = np.zeros(n_peaks)
+    if n_peaks == 0:
+        return most, level
+    P = min(n_threads, max(n_peaks // 256, 1)) if n_threads > 1 else 1
+    r_in2 = RING[0] * RING[0]
+    r_out = RING[1]
+    r_out2 = r_out * r_out
+    ring_cap = (2 * r_out + 1) ** 2
+    for tid in prange(P):
+        ring = np.empty(ring_cap, np.float64)
+        for k in range(tid, n_peaks, P):
+            hk = host[k]
+            if hk == k or hk < 0:
+                continue
+            y0, x0 = peaks[k, 0], peaks[k, 1]
+            n = 0
+            y_lo = max(y0 - r_out, 0)
+            y_hi = min(y0 + r_out + 1, ny)
+            x_lo = max(x0 - r_out, 0)
+            x_hi = min(x0 + r_out + 1, nx)
+            for y in range(y_lo, y_hi):
+                dy2 = (y - y0) * (y - y0)
+                for x in range(x_lo, x_hi):
+                    d2 = dy2 + (x - x0) * (x - x0)
+                    if r_in2 <= d2 <= r_out2:
+                        ring[n] = filt[y, x]
+                        n += 1
+            most[k] = np.median(ring[:n])
+            lv = np.percentile(ring[:n], 25)
+            level[k] = lv if lv > 0.0 else 0.0
+            y = 2 * peaks[hk, 0] - y0
+            x = 2 * peaks[hk, 1] - x0
+            if 0 <= y < ny and 0 <= x < nx and labels[y, x] > 0:
+                fv = float(filt[y, x])
+                if fv > most[k]:
+                    most[k] = fv
+    return most, level
+
+
 def _under(filt, labels, peaks, host):
     """Light that each object connected to a brighter one stands on, 0 for the
     others.
@@ -1007,26 +1892,8 @@ def _under(filt, labels, peaks, host):
     centre, whose spikes and rings are alike on both sides. ``level``, for its
     footprint and photometry: the ring's lower quartile, since a close
     companion fills part of the ring."""
-    ny, nx = filt.shape
-    most = np.zeros(len(peaks))
-    level = np.zeros(len(peaks))
-    ring = np.empty((2 * RING[1] + 1) ** 2)
-    for k in range(len(peaks)):
-        if host[k] == k or host[k] < 0:
-            continue
-        y0, x0 = peaks[k]
-        n = 0
-        for y in range(max(y0 - RING[1], 0), min(y0 + RING[1] + 1, ny)):
-            for x in range(max(x0 - RING[1], 0), min(x0 + RING[1] + 1, nx)):
-                if RING[0] ** 2 <= (y - y0) ** 2 + (x - x0) ** 2 <= RING[1] ** 2:
-                    ring[n] = filt[y, x]
-                    n += 1
-        most[k] = np.median(ring[:n])
-        level[k] = np.percentile(ring[:n], 25)
-        y, x = 2 * peaks[host[k]] - peaks[k]
-        if 0 <= y < ny and 0 <= x < nx and labels[y, x] > 0:
-            most[k] = max(most[k], filt[y, x])
-    return most, np.maximum(level, 0)
+    n_threads = max(int(get_num_threads()), 1)
+    return _under_par(filt, labels, peaks, host, n_threads)
 
 
 # Label of light that is no object's own.
@@ -1041,6 +1908,23 @@ def _trim(labels, filt, threshold, level):
         k = labels.flat[i] - 1
         if k >= 0 and level[k] > 0 and filt.flat[i] - level[k] <= threshold.flat[i]:
             labels.flat[i] = NO_ROW
+
+
+@njit(cache=True, parallel=True)
+def _relabel_and_trim(labels, filt, noise, nsigma, number, level):
+    """In-place relabelling and wing-light trimming in one parallel pass."""
+    ny, nx = labels.shape
+    ns = np.float32(nsigma)
+    for y in prange(ny):
+        for x in range(nx):
+            old = labels[y, x]
+            if old > 0:
+                new_lab = number[old]
+                if new_lab > 0:
+                    lv = level[new_lab - 1]
+                    if lv > 0.0 and filt[y, x] - lv <= ns * np.float32(noise[y, x]):
+                        new_lab = NO_ROW
+                labels[y, x] = new_lab
 
 
 def detect(filt, noise, nsigma, **rule):
@@ -1059,15 +1943,16 @@ def detect(filt, noise, nsigma, **rule):
     """
     labels, peaks, host = segment(filt, noise, nsigma, **rule)
     at = tuple(peaks.T)
-    height, threshold = filt[at].astype(float), nsigma * noise[at].astype(float)
+    height = filt[at].astype(float)
+    threshold = nsigma * np.asarray(noise[at], dtype=np.float32).astype(float)
     most, level = _under(filt, labels, peaks, host)
     light = np.maximum(wings(labels, peaks, height, threshold), most)
     keep = height - light > threshold
     number = np.zeros(len(peaks) + 1, labels.dtype)
     number[1:][keep] = np.arange(1, keep.sum() + 1)
-    labels = number[labels]
-    _trim(labels, filt, noise * np.float32(nsigma), level[keep])
-    return labels, peaks[keep], level[keep]
+    level_keep = level[keep]
+    _relabel_and_trim(labels, filt, noise, float(nsigma), number, level_keep)
+    return labels, peaks[keep], level_keep
 
 
 # --------------------------------------------------------------------------- #
