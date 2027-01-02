@@ -528,8 +528,189 @@ def sky(image, weight, size, width=3):
 # Filter
 # --------------------------------------------------------------------------- #
 
-# Rows filtered at a time.
+# Rows filtered at a time in the fallback convolution path.
 STRIP = 512
+
+
+@njit(cache=True, parallel=True)
+def _smooth_1x1(image, var, filt, noise):
+    """Fast path for a normalized 1x1 detection kernel."""
+    ny, nx = image.shape
+    for y in prange(ny):
+        for x in range(nx):
+            v = var[y, x]
+            if np.isfinite(v):
+                filt[y, x] = np.float32(image[y, x])
+                noise[y, x] = np.sqrt(np.float32(v)) if v > 0.0 else np.float32(0.0)
+            else:
+                filt[y, x] = np.float32(0.0)
+                noise[y, x] = np.float32(0.0)
+
+
+@njit(cache=True, parallel=True)
+def _smooth_sep(image, var, ky, kx, ky2, kx2, filt, noise, n_threads):
+    """Tiled separable masked convolution of ``image`` and ``var``."""
+    ny, nx = image.shape
+    kh = len(ky)
+    kw = len(kx)
+    hy = kh // 2
+    hx = kw // 2
+    BY = 64
+    BX = 512
+    nty = (ny + BY - 1) // BY
+    ntx = (nx + BX - 1) // BX
+    n_tiles = nty * ntx
+    n_workers = min(n_threads, max(n_tiles, 1))
+    buf_h = BY + 2 * hy
+    row_pad = BX + 2 * hx
+    f0 = np.float32(0.0)
+    f_min = np.float32(1e-3)
+    f_half = np.float32(0.5)
+
+    for tid in prange(n_workers):
+        h_img = np.empty((buf_h, BX), np.float32)
+        h_var = np.empty((buf_h, BX), np.float32)
+        h_msk = np.empty((buf_h, BX), np.float32)
+        row_i = np.empty(row_pad, np.float32)
+        row_v = np.empty(row_pad, np.float32)
+        row_g = np.empty(row_pad, np.float32)
+        out_f = np.empty(BX, np.float32)
+        out_v = np.empty(BX, np.float32)
+        out_s = np.empty(BX, np.float32)
+
+        for tile in range(tid, n_tiles, n_workers):
+            ty = tile // ntx
+            tx = tile % ntx
+            y0 = ty * BY
+            y1 = min(y0 + BY, ny)
+            x0 = tx * BX
+            x1 = min(x0 + BX, nx)
+            th = y1 - y0
+            tw = x1 - x0
+            h_rows = th + 2 * hy
+
+            interior = (y0 >= hy) and (y1 + hy <= ny) and (x0 >= hx) and (x1 + hx <= nx)
+            all_good = interior
+            if all_good:
+                for r in range(y0 - hy, y1 + hy):
+                    for c in range(x0 - hx, x1 + hx):
+                        if not np.isfinite(var[r, c]):
+                            all_good = False
+                            break
+                    if not all_good:
+                        break
+
+            if all_good:
+                # Fast path: every pixel in the halo is valid so share == 1.
+                for r_loc in range(h_rows):
+                    r = y0 - hy + r_loc
+                    k0 = kx[0]
+                    k02 = kx2[0]
+                    base = x0 - hx
+                    for c in range(tw):
+                        col = base + c
+                        h_img[r_loc, c] = np.float32(image[r, col]) * k0
+                        h_var[r_loc, c] = np.float32(var[r, col]) * k02
+                    for tap in range(1, kw):
+                        kt = kx[tap]
+                        kt2 = kx2[tap]
+                        off = base + tap
+                        for c in range(tw):
+                            col = off + c
+                            h_img[r_loc, c] += np.float32(image[r, col]) * kt
+                            h_var[r_loc, c] += np.float32(var[r, col]) * kt2
+                for y_loc in range(th):
+                    k0 = ky[0]
+                    k02 = ky2[0]
+                    for c in range(tw):
+                        out_f[c] = h_img[y_loc, c] * k0
+                        out_v[c] = h_var[y_loc, c] * k02
+                    for tap in range(1, kh):
+                        kt = ky[tap]
+                        kt2 = ky2[tap]
+                        src_r = y_loc + tap
+                        for c in range(tw):
+                            out_f[c] += h_img[src_r, c] * kt
+                            out_v[c] += h_var[src_r, c] * kt2
+                    ry = y0 + y_loc
+                    for c in range(tw):
+                        filt[ry, x0 + c] = out_f[c]
+                        vv = out_v[c]
+                        noise[ry, x0 + c] = np.sqrt(vv) if vv > f0 else f0
+            else:
+                # General path: handles masked pixels and image boundaries.
+                rw = tw + 2 * hx
+                for r_loc in range(h_rows):
+                    r = y0 - hy + r_loc
+                    if r < 0 or r >= ny:
+                        for c in range(tw):
+                            h_img[r_loc, c] = f0
+                            h_var[r_loc, c] = f0
+                            h_msk[r_loc, c] = f0
+                        continue
+                    base = x0 - hx
+                    for c in range(rw):
+                        col = base + c
+                        if 0 <= col < nx:
+                            vv = var[r, col]
+                            if np.isfinite(vv):
+                                row_i[c] = np.float32(image[r, col])
+                                row_v[c] = np.float32(vv)
+                                row_g[c] = np.float32(1.0)
+                            else:
+                                row_i[c] = f0
+                                row_v[c] = f0
+                                row_g[c] = f0
+                        else:
+                            row_i[c] = f0
+                            row_v[c] = f0
+                            row_g[c] = f0
+                    k0 = kx[0]
+                    k02 = kx2[0]
+                    for c in range(tw):
+                        h_img[r_loc, c] = row_i[c] * k0
+                        h_var[r_loc, c] = row_v[c] * k02
+                        h_msk[r_loc, c] = row_g[c] * k0
+                    for tap in range(1, kw):
+                        kt = kx[tap]
+                        kt2 = kx2[tap]
+                        for c in range(tw):
+                            sc = c + tap
+                            h_img[r_loc, c] += row_i[sc] * kt
+                            h_var[r_loc, c] += row_v[sc] * kt2
+                            h_msk[r_loc, c] += row_g[sc] * kt
+
+                for y_loc in range(th):
+                    k0 = ky[0]
+                    k02 = ky2[0]
+                    for c in range(tw):
+                        out_f[c] = h_img[y_loc, c] * k0
+                        out_v[c] = h_var[y_loc, c] * k02
+                        out_s[c] = h_msk[y_loc, c] * k0
+                    for tap in range(1, kh):
+                        kt = ky[tap]
+                        kt2 = ky2[tap]
+                        src_r = y_loc + tap
+                        for c in range(tw):
+                            out_f[c] += h_img[src_r, c] * kt
+                            out_v[c] += h_var[src_r, c] * kt2
+                            out_s[c] += h_msk[src_r, c] * kt
+                    ry = y0 + y_loc
+                    for c in range(tw):
+                        share = out_s[c]
+                        if share > f_min:
+                            if not np.isfinite(var[ry, x0 + c]):
+                                if share < f_half:
+                                    share = f_half
+                            inv_s = np.float32(1.0) / share
+                            filt[ry, x0 + c] = out_f[c] * inv_s
+                            vv = out_v[c]
+                            noise[ry, x0 + c] = (
+                                np.sqrt(vv) * inv_s if vv > f0 else f0
+                            )
+                        else:
+                            filt[ry, x0 + c] = f0
+                            noise[ry, x0 + c] = f0
 
 
 def smooth(image, var, kernel):
@@ -559,9 +740,35 @@ def smooth(image, var, kernel):
         no data.
     """
     kernel = np.asarray(kernel, np.float32) / np.sum(kernel, dtype=np.float32)
-    half = kernel.shape[0] // 2
+    kh, kw = kernel.shape
     filt = np.empty(image.shape, np.float32)
     noise = np.empty(image.shape, np.float32)
+
+    if kh == 1 and kw == 1:
+        _smooth_1x1(image, var, filt, noise)
+        return filt, noise
+
+    if (kh & 1) == 1 and (kw & 1) == 1 and kh <= 31 and kw <= 31:
+        kf = np.ascontiguousarray(kernel[::-1, ::-1], np.float64)
+        u, s, vt = np.linalg.svd(kf, full_matrices=False)
+        if s[0] > 0.0:
+            ky = u[:, 0] * np.sqrt(s[0])
+            kx = vt[0, :] * np.sqrt(s[0])
+            if ky.sum() < 0.0:
+                ky = -ky
+                kx = -kx
+            ky_f = np.ascontiguousarray(ky, np.float32)
+            kx_f = np.ascontiguousarray(kx, np.float32)
+            kmax = float(np.max(np.abs(kf)))
+            if kmax > 0.0 and float(np.max(np.abs(kf - np.outer(ky_f, kx_f)))) <= 1e-6 * kmax:
+                n_threads = max(int(get_num_threads()), 1)
+                _smooth_sep(
+                    image, var, ky_f, kx_f, ky_f * ky_f, kx_f * kx_f,
+                    filt, noise, n_threads,
+                )
+                return filt, noise
+
+    half = kh // 2
 
     def fill(top):
         """Rows ``top`` to ``top + STRIP``."""

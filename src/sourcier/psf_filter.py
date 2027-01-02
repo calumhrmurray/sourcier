@@ -14,10 +14,12 @@ rotation relative to the tile.
 Array convention: ``kernel[iy, ix]`` with ``iy`` increasing with tile ``y``.
 """
 
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from astropy.wcs.wcs import InvalidCoordinateError
+from numba import njit
 from scipy import ndimage
 from scipy.fft import irfft2, next_fast_len, rfft2
 from scipy.optimize import nnls
@@ -233,16 +235,63 @@ def _cell_spans(centres, n):
     return spans
 
 
-def _extract_padded_cell(src, r0, r1, c0, c1, h, fy, fx):
-    """Copy ``src[r0-h:r1+h, c0-h:c1+h]`` into a zero-padded ``(fy, fx)`` float32 buffer."""
-    ny, nx = src.shape
-    buf = np.zeros((fy, fx), dtype=np.float32)
-    sy0, sy1 = max(r0 - h, 0), min(r1 + h, ny)
-    sx0, sx1 = max(c0 - h, 0), min(c1 + h, nx)
+@njit(cache=True, nogil=True)
+def _extract_masked_padded_cell(img, weight, buf, r0, r1, c0, c1, h):
+    """Fill ``buf`` with zero-padded masked ``img[r0-h:r1+h, c0-h:c1+h]``."""
+    ny, nx = img.shape
+    fy, fx = buf.shape
+    sy0 = max(r0 - h, 0)
+    sy1 = min(r1 + h, ny)
+    sx0 = max(c0 - h, 0)
+    sx1 = min(c1 + h, nx)
     dy0 = sy0 - (r0 - h)
     dx0 = sx0 - (c0 - h)
-    buf[dy0:dy0 + (sy1 - sy0), dx0:dx0 + (sx1 - sx0)] = src[sy0:sy1, sx0:sx1]
-    return buf
+    sh = sy1 - sy0
+    sw = sx1 - sx0
+    dy1 = dy0 + sh
+    dx1 = dx0 + sw
+    f0 = np.float32(0.0)
+    for y in range(dy0):
+        for x in range(fx):
+            buf[y, x] = f0
+    for y in range(sh):
+        by = dy0 + y
+        iy = sy0 + y
+        for x in range(dx0):
+            buf[by, x] = f0
+        for x in range(sw):
+            ix = sx0 + x
+            v = img[iy, ix]
+            if weight[iy, ix] > 0.0 and np.isfinite(v):
+                buf[by, dx0 + x] = np.float32(v)
+            else:
+                buf[by, dx0 + x] = f0
+        for x in range(dx1, fx):
+            buf[by, x] = f0
+    for y in range(dy1, fy):
+        for x in range(fx):
+            buf[y, x] = f0
+
+
+@njit(cache=True, nogil=True)
+def _accum_bilinear(conv, wy_s, wx_s, out, r0, c0, h2, first):
+    """Accumulate ``conv[h2:h2+rh, h2:h2+cw] * wy_s[:, None] * wx_s[None, :]`` into ``out``."""
+    rh = len(wy_s)
+    cw = len(wx_s)
+    if first:
+        for y in range(rh):
+            wy_y = wy_s[y]
+            oy = r0 + y
+            cy = h2 + y
+            for x in range(cw):
+                out[oy, c0 + x] = conv[cy, h2 + x] * (wy_y * wx_s[x])
+    else:
+        for y in range(rh):
+            wy_y = wy_s[y]
+            oy = r0 + y
+            cy = h2 + y
+            for x in range(cw):
+                out[oy, c0 + x] += conv[cy, h2 + x] * (wy_y * wx_s[x])
 
 
 def psf_filtered(img, weight, grid, size=15):
@@ -283,38 +332,91 @@ def psf_filtered(img, weight, grid, size=15):
     )
     wx = _hat(xs, nx).astype(np.float32)
     wy = _hat(ys, ny).astype(np.float32)
-    src = np.where((weight > 0) & np.isfinite(img), img, 0).astype(np.float32)
 
-    # The kernels' transforms, one per shape of cell.
-    ker_fft = {}
-    cells = []
-    for r0, r1, j_nodes in _cell_spans(ys, ny):
-        fy = next_fast_len((r1 - r0) + 2 * h + size - 1, real=True)
-        for c0, c1, i_nodes in _cell_spans(xs, nx):
-            fx = next_fast_len((c1 - c0) + 2 * h + size - 1, real=True)
-            if (fy, fx) not in ker_fft:
-                ker_fft[fy, fx] = rfft2(ker_flip, s=(fy, fx), axes=(-2, -1))
-            cells.append((r0, r1, j_nodes, c0, c1, i_nodes, fy, fx))
-
+    row_spans = _cell_spans(ys, ny)
+    col_spans = _cell_spans(xs, nx)
     out = np.empty((ny, nx), dtype=np.float32)
+    n_threads = max(int(claimed()), 1)
+    h2 = 2 * h
+    row_cache = {}
+    tls = threading.local()
+
+    def _get_buffers(fy, fx):
+        bufs = getattr(tls, "bufs", None)
+        if bufs is None:
+            bufs = {}
+            tls.bufs = bufs
+        pair = bufs.get((fy, fx))
+        if pair is None:
+            if len(bufs) >= 2:
+                bufs.clear()
+            pair = (
+                np.empty((fy, fx), dtype=np.float32),
+                np.empty((fy, fx // 2 + 1), dtype=np.complex64),
+            )
+            bufs[(fy, fx)] = pair
+        return pair
 
     def fill(cell):
         r0, r1, j_nodes, c0, c1, i_nodes, fy, fx = cell
-        rh, cw = r1 - r0, c1 - c0
-        f_src = rfft2(_extract_padded_cell(src, r0, r1, c0, c1, h, fy, fx))
-        acc = np.zeros((rh, cw), dtype=np.float32)
+        pad_buf, prod_buf = _get_buffers(fy, fx)
+        _extract_masked_padded_cell(img, weight, pad_buf, r0, r1, c0, c1, h)
+        f_src = rfft2(pad_buf, workers=1, overwrite_x=True)
+        first = True
         for j in j_nodes:
+            wy_s = wy[j, r0:r1]
+            kf_map = row_cache[(fy, fx, j)]
             for i in i_nodes:
-                conv = irfft2(f_src * ker_fft[fy, fx][j, i], s=(fy, fx))
-                acc += (
-                    conv[2 * h:2 * h + rh, 2 * h:2 * h + cw]
-                    * wy[j, r0:r1][:, None]
-                    * wx[i, c0:c1][None, :]
-                )
-        out[r0:r1, c0:c1] = acc
+                np.multiply(f_src, kf_map[i], out=prod_buf)
+                conv = irfft2(prod_buf, s=(fy, fx), workers=1, overwrite_x=True)
+                _accum_bilinear(conv, wy_s, wx[i, c0:c1], out, r0, c0, h2, first)
+                first = False
 
-    with ThreadPoolExecutor(claimed()) as pool:
-        list(pool.map(fill, cells))
+    def _process_band(pool, r0, r1, j_nodes):
+        fy = next_fast_len((r1 - r0) + h2 + size - 1, real=True)
+        needed_i = {}
+        band_cells = []
+        for c0, c1, i_nodes in col_spans:
+            fx = next_fast_len((c1 - c0) + h2 + size - 1, real=True)
+            s = needed_i.setdefault(fx, set())
+            s.update(i_nodes)
+            band_cells.append((r0, r1, j_nodes, c0, c1, i_nodes, fy, fx))
+
+        keep_keys = {(fy, fx, j) for fx in needed_i for j in j_nodes}
+        for k in list(row_cache):
+            if k not in keep_keys:
+                del row_cache[k]
+
+        for fx, i_set in needed_i.items():
+            i_list = sorted(i_set)
+            for j in j_nodes:
+                key = (fy, fx, j)
+                existing = row_cache.get(key)
+                if existing is None or any(i not in existing for i in i_list):
+                    batch = rfft2(
+                        ker_flip[j, i_list], s=(fy, fx),
+                        axes=(-2, -1), workers=n_threads,
+                    )
+                    row_cache[key] = {
+                        i: batch[idx] for idx, i in enumerate(i_list)
+                    }
+
+        if pool is None:
+            for cell in band_cells:
+                fill(cell)
+        else:
+            # Schedule full interior cells before half-width edge cells to
+            # avoid a single straggler cell at the end of each row-band.
+            band_cells.sort(key=lambda c: -(len(c[5]) * c[7]))
+            list(pool.map(fill, band_cells))
+
+    if n_threads == 1:
+        for r0, r1, j_nodes in row_spans:
+            _process_band(None, r0, r1, j_nodes)
+    else:
+        with ThreadPoolExecutor(max_workers=n_threads) as pool:
+            for r0, r1, j_nodes in row_spans:
+                _process_band(pool, r0, r1, j_nodes)
     return out
 
 
