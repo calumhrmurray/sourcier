@@ -71,44 +71,7 @@ def _detect_image(
     filtered=None, filtered_nsigma=None, flags=None, stamp=0, zero_point=30.0,
     faint_nsigma=None,
 ):
-    """Objects of an image.
-
-    @sc [decision:detection.tile_detection]
-    @sc [decision:detection.saturation_level]
-
-    Parameters
-    ----------
-    image, weight : numpy.ndarray
-        Image, and its inverse variance up to a constant factor.
-    header : astropy.io.fits.Header
-        Its header: WCS, ``GAIN`` and ``SATURATE``.
-    kernel : numpy.ndarray
-        Detection filter.
-    nsigma : float
-        Threshold, in sigma of the filtered noise.
-    minarea : int
-        Fewest pixels of a footprint.
-    mesh, mesh_filter : int
-        Sky mesh [pixels] and its median filter [meshes].
-    filtered : numpy.ndarray, optional
-        The image filtered by its PSF, which decides which objects are kept or
-        added (:func:`~sourcier.choice.choose`).
-    filtered_nsigma : float
-        Its threshold, in sigma of its own noise there.
-    flags : numpy.ndarray, optional
-        Flag image, OR'ed over each footprint as ``IMAFLAGS_ISO``.
-    stamp : int, optional
-        Side of ``VIGNET``; without it there is none.
-    zero_point : float
-        Magnitude of a flux of 1.
-
-    Returns
-    -------
-    columns : dict
-    labels, level, noise : numpy.ndarray
-        Footprints (``NUMBER``, 0 for sky, -1 for one without a row), sky
-        level and noise per pixel.
-    """
+    """Shared implementation for :func:`detect_image` and :func:`detect_exposure`."""
     image = image.astype(np.float32, copy=False)
     weight = weight.astype(np.float32, copy=False)
     level, noise, scale = detection.sky(image, weight, mesh, mesh_filter)
@@ -174,57 +137,66 @@ def detect_image(
     image, weight, header, kernel, *, nsigma, minarea, mesh, mesh_filter,
     filtered=None, filtered_nsigma=None, flags=None, stamp=0, zero_point=30.0,
 ):
-    """Objects of an image.
+    """Detect and measure objects in an astronomical image.
 
-    @sc [decision:detection.tile_detection]
-    @sc [decision:detection.saturation_level]
+    Parameters
+    ----------
+    image, weight : numpy.ndarray
+        Image and its inverse variance up to a constant factor.
+    header : astropy.io.fits.Header
+        FITS header carrying WCS, ``GAIN``, and ``SATURATE``.
+    kernel : numpy.ndarray
+        Compact round detection filter.
+    nsigma : float
+        Detection threshold in sigma of the filtered noise.
+    minarea : int
+        Fewest pixels of a footprint.
+    mesh, mesh_filter : int
+        Sky mesh size [pixels] and median filter width [meshes].
+    filtered : numpy.ndarray, optional
+        PSF-filtered image that decides which objects are kept or added
+        (:func:`~sourcier.choice.choose`).
+    filtered_nsigma : float, optional
+        Threshold on ``filtered``, in sigma of its local noise.
+    flags : numpy.ndarray, optional
+        Flag image, OR'ed over each footprint as ``IMAFLAGS_ISO``.
+    stamp : int, optional
+        Side of ``VIGNET`` stamps; 0 omits ``VIGNET``.
+    zero_point : float, optional
+        Magnitude zero point (default 30.0).
+
+    Returns
+    -------
+    columns : dict
+        SExtractor-compatible catalogue columns.
+    labels, level, noise : numpy.ndarray
+        Footprints (``NUMBER``, 0 for sky, ``NO_ROW`` for unowned light),
+        sky level, and sky noise per pixel.
     """
-    cat, labels, level, noise, _ = _detect_image(
+    return _detect_image(
         image, weight, header, kernel, nsigma=nsigma, minarea=minarea,
         mesh=mesh, mesh_filter=mesh_filter, filtered=filtered,
         filtered_nsigma=filtered_nsigma, flags=flags, stamp=stamp,
         zero_point=zero_point,
-    )
-    return cat, labels, level, noise
+    )[:4]
 
 
-def detect_exposure(
-    image, weight, header, kernel, *, nsigma, minarea, mesh, mesh_filter,
-    flags=None, stamp=0, zero_point=30.0, faint_nsigma=3.0,
-):
-    """Objects of a single-exposure CCD, plus centroids of faint detections
-    used to mask undetected galaxies from the shape-fit sky map."""
-    return _detect_image(
-        image, weight, header, kernel, nsigma=nsigma, minarea=minarea,
-        mesh=mesh, mesh_filter=mesh_filter, flags=flags, stamp=stamp,
-        zero_point=zero_point, faint_nsigma=faint_nsigma,
-    )
+def detect_exposure(*args, faint_nsigma=3.0, **kwargs):
+    """Like :func:`detect_image`, also returning ``faint_xy`` centroids of
+    faint detections for exposure sky masking."""
+    return _detect_image(*args, faint_nsigma=faint_nsigma, **kwargs)
 
 
-@njit(cache=True)
 def _label_centroids(labels, n):
     """Unweighted pixel centroids ``(x, y)`` of positive label footprints."""
-    sx = np.zeros(n, np.float64)
-    sy = np.zeros(n, np.float64)
-    cnt = np.zeros(n, np.int64)
-    ny, nx = labels.shape
-    for y in range(ny):
-        for x in range(nx):
-            k = labels[y, x]
-            if k > 0:
-                sx[k - 1] += x
-                sy[k - 1] += y
-                cnt[k - 1] += 1
-    out_x = np.empty(n, np.float64)
-    out_y = np.empty(n, np.float64)
-    m = 0
-    for i in range(n):
-        if cnt[i] > 0:
-            out_x[m] = sx[i] / cnt[i]
-            out_y[m] = sy[i] / cnt[i]
-            m += 1
-    return out_x[:m], out_y[:m]
-
+    ys, xs = np.nonzero(labels > 0)
+    k = labels[ys, xs] - 1
+    cnt = np.bincount(k, minlength=n)
+    keep = cnt > 0
+    return (
+        np.bincount(k, weights=xs, minlength=n)[keep] / cnt[keep],
+        np.bincount(k, weights=ys, minlength=n)[keep] / cnt[keep],
+    )
 
 
 def ldac(columns, header):

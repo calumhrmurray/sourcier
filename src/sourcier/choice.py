@@ -31,7 +31,7 @@ from scipy.spatial import cKDTree
 
 from .core import NO_ROW
 
-# Closest an island may lie to a round footprint (pixels, centre to centre)
+# Closest an island may lie to a round footprint (pixels, edge to edge)
 # and still be a new object. Larger than a new object's disc.
 MIN_SEP = 5.0
 
@@ -45,7 +45,7 @@ DET_OWN, DET_SHARED, DET_NEAR, DET_NEW = 1, 2, 3, 4
 _EIGHT = np.ones((3, 3), int)
 
 
-def assign_islands(seg, detected, min_sep=MIN_SEP):
+def assign_islands(seg, detected, min_sep=MIN_SEP, minarea=1):
     """Match the PSF-filtered image's islands to the round image's footprints.
 
     Parameters
@@ -56,6 +56,8 @@ def assign_islands(seg, detected, min_sep=MIN_SEP):
         Pixels detected on the PSF-filtered image
     min_sep : float
         An island closer than this to a footprint is not a new object
+    minarea : int
+        Fewest pixels of a detected island
 
     Returns
     -------
@@ -71,7 +73,14 @@ def assign_islands(seg, detected, min_sep=MIN_SEP):
         ``ndimage.find_objects(islands)``, for :func:`island_peaks`
     """
     islands, n_isl = ndimage.label(detected, structure=_EIGHT)
-    over = detected & (seg > 0)
+    if minarea > 1 and n_isl > 0:
+        keep = np.bincount(islands.ravel(), minlength=n_isl + 1) >= minarea
+        keep[0] = False
+        islands = np.where(keep[islands], islands, 0)
+        valid = keep[1:]
+    else:
+        valid = np.ones(n_isl, dtype=bool)
+    over = (islands > 0) & (seg > 0)
     pairs = np.column_stack(np.divmod(
         np.unique(islands[over].astype(np.int64) << 32 | seg[over]), 1 << 32
     ))
@@ -85,7 +94,7 @@ def assign_islands(seg, detected, min_sep=MIN_SEP):
     pad = int(np.ceil(min_sep))
     min_sep2 = float(min_sep) ** 2
     new = []
-    for isl in np.flatnonzero(n_obj[1:] == 0) + 1:
+    for isl in np.flatnonzero(valid & (n_obj[1:] == 0)) + 1:
         box = tuple(
             slice(max(s.start - pad, 0), s.stop + pad) for s in boxes[isl - 1]
         )
@@ -97,18 +106,17 @@ def assign_islands(seg, detected, min_sep=MIN_SEP):
                 diff = pts[:, None, :] - near[None, :, :]
                 d2 = np.einsum("ijk,ijk->ij", diff, diff)
                 flat_k = int(np.argmin(d2))
-                _, j_near = divmod(flat_k, len(near))
-                if d2.flat[flat_k] < min_sep2:
-                    lab = int(seg_box[tuple(near[j_near])])
-                    status.setdefault(lab, DET_NEAR)
-                    continue
+                near_d2 = d2.flat[flat_k]
+                j_near = flat_k % len(near)
             else:
                 dist, idx = cKDTree(near).query(pts)
                 k = int(np.argmin(dist))
-                if dist[k] < min_sep:
-                    lab = int(seg_box[tuple(near[idx[k]])])
-                    status.setdefault(lab, DET_NEAR)
-                    continue
+                near_d2 = dist[k] ** 2
+                j_near = idx[k]
+            if near_d2 < min_sep2:
+                lab = int(seg_box[tuple(near[j_near])])
+                status.setdefault(lab, DET_NEAR)
+                continue
         new.append(isl)
     return status, islands, np.array(new, int), boxes
 
@@ -147,19 +155,21 @@ def draw_discs(seg, peaks, first, radius=DISC_RADIUS):
         cut[(r2 <= radius**2) & free] = lab
 
 
-def choose(labels, level, detected, image):
+def choose(labels, level, detected, image, *, minarea=1):
     """Keep the objects that the PSF-filtered image detects, and add its own.
 
     Parameters
     ----------
     labels : numpy.ndarray
         Footprints on the round image, 1 to n, 0 for sky
-    level : numpy.ndarray
-        Light each of the n stands on
+    level : numpy.ndarray or None
+        Light each of the n stands on; ``None`` treats all levels as 0
     detected : numpy.ndarray of bool
         Pixels detected on the PSF-filtered image
     image : numpy.ndarray
         The PSF-filtered image
+    minarea : int, optional
+        Fewest pixels of a detected island (default 1)
 
     Returns
     -------
@@ -171,13 +181,14 @@ def choose(labels, level, detected, image):
     status : numpy.ndarray
         ``PSF_DET`` of the m objects
     """
-    status, islands, new, boxes = assign_islands(labels, detected)
+    status, islands, new, boxes = assign_islands(labels, detected, minarea=minarea)
     # An island on the light of a brighter object is that light.
-    lit = np.unique(islands[(labels == NO_ROW) & detected])
+    lit = np.unique(islands[(labels == NO_ROW) & (islands > 0)])
     new = new[~np.isin(new, lit)]
     kept = np.array(sorted(status), int)
+    max_lab = max(int(labels.max()), 0) if labels.size else 0
     # The last entry is that of the label NO_ROW, -1.
-    number = np.full(labels.max() + 2, NO_ROW, labels.dtype)
+    number = np.full(max_lab + 2, NO_ROW, labels.dtype)
     number[0] = 0
     number[kept] = np.arange(1, len(kept) + 1)
     labels = number[labels]
@@ -186,6 +197,7 @@ def choose(labels, level, detected, image):
         island_peaks(image, islands, new, boxes=boxes),
         len(kept) + 1,
     )
-    return labels, np.r_[level[kept - 1], np.zeros(len(new))], np.array(
+    kept_level = np.zeros(len(kept)) if level is None else level[kept - 1]
+    return labels, np.r_[kept_level, np.zeros(len(new))], np.array(
         [status[k] for k in kept] + [DET_NEW] * len(new), np.int32
     )

@@ -40,6 +40,15 @@ def _mock_wing(stamps, wing_size=101):
     return out
 
 
+def _moments(img):
+    """HSM adaptive moments (g1, g2, sigma) for verifying test PSF stamps."""
+    m = galsim.hsm.FindAdaptiveMom(
+        galsim.Image(np.ascontiguousarray(img), scale=1.0),
+        strict=True,
+    )
+    return m.observed_shape.g1, m.observed_shape.g2, m.moments_sigma
+
+
 def _gauss_stamp(size, sigma=1.8, g1=0.0, g2=0.0, sampling=1.0):
     obj = galsim.Gaussian(sigma=sigma).shear(g1=g1, g2=g2)
     img = obj.drawImage(nx=size, ny=size, scale=sampling, method="sb").array
@@ -68,7 +77,7 @@ def test_to_tile_grid_handles_wcs_rotation_and_flip():
     jc = pf.jacobians_batch(w_ccd, [500.0], [500.0])[0]
     res = pf.to_tile_grid(stamp, jc, jt, 25)
     assert res.sum() == pytest.approx(1.0)
-    g1, g2, _ = pf.moments(res)
+    g1, g2, _ = _moments(res)
     assert g1 == pytest.approx(0.0, abs=3e-3)
     assert g2 == pytest.approx(0.10, abs=3e-3)
 
@@ -76,7 +85,7 @@ def test_to_tile_grid_handles_wcs_rotation_and_flip():
     w_rot180 = _make_wcs(rot_deg=180.0, flip_x=False)
     jr = pf.jacobians_batch(w_rot180, [500.0], [500.0])[0]
     res_r = pf.to_tile_grid(stamp, jr, jt, 25)
-    g1r, g2r, _ = pf.moments(res_r)
+    g1r, g2r, _ = _moments(res_r)
     assert g1r == pytest.approx(0.10, abs=3e-3)
     assert g2r == pytest.approx(0.0, abs=3e-3)
 
@@ -85,7 +94,7 @@ def test_to_tile_grid_handles_wcs_rotation_and_flip():
     w_mirror = _make_wcs(rot_deg=0.0, flip_x=True)
     jm = pf.jacobians_batch(w_mirror, [500.0], [500.0])[0]
     res_m = pf.to_tile_grid(stamp_oblique, jm, jt, 25)
-    g1m, g2m, _ = pf.moments(res_m)
+    g1m, g2m, _ = _moments(res_m)
     assert g1m == pytest.approx(0.06, abs=3e-3)
     assert g2m == pytest.approx(-0.08, abs=3e-3)
 
@@ -137,8 +146,8 @@ def test_psf_filtered_uniform_matches_correlate_and_tracks_local_psf():
     pt[64, 112] = 100.0
     det_v = pf.psf_filtered(pt, wt, grid_v, size=15)
     assert np.isfinite(det_v).all()
-    g1_left, _, _ = pf.moments(det_v[56:73, 8:25])
-    g1_right, _, _ = pf.moments(det_v[56:73, 104:121])
+    g1_left, _, _ = _moments(det_v[56:73, 8:25])
+    g1_right, _, _ = _moments(det_v[56:73, 104:121])
     assert g1_left > 0.08
     assert g1_right < -0.08
 
@@ -162,9 +171,13 @@ def test_grid_averages_accepted_models():
         image, image + 1, w, ccds, eval_psf=_mock_eval_psf
     )
     assert filtered.shape == image.shape
-    assert pf.moments(mean)[:2] == pytest.approx((0.04, 0.06), abs=5e-3)
+    assert _moments(mean)[:2] == pytest.approx((0.04, 0.06), abs=5e-3)
     with pytest.raises(ValueError, match="no accepted PSF"):
         pf.tile_filtered(image, image + 1, w, ccds[1:], eval_psf=_mock_eval_psf)
+    with pytest.raises(ValueError, match="eval_psf"):
+        pf.coadd_psf_grid(w, (1000, 1000), ccds)
+    with pytest.raises(ValueError, match="eval_psf"):
+        pf.coadd_r_psfs(w, (1000, 1000), None, ccds, [500.0], [500.0], wing=False)
 
 
 def _moffat_stamp(size, fwhm=3.6, beta=2.5):
@@ -316,3 +329,37 @@ def test_coadd_r_psfs_weights_wing_and_medoid():
     assert res["wing_scale"][g_both] == pytest.approx(1.0 / ref_fin_both, rel=5e-4)
     assert res["wing_scale"][g_gap] == pytest.approx(1.0 / ref_fin_gap, rel=5e-4)
     assert res["wing_scale"][g_gap] > 1.005 and res["wing_scale"][g_both] > 1.005
+
+
+def test_ccd_candidate_mask_trig_parity_and_large_margin():
+    from sourcier.geometry import ccd_candidate_mask
+
+    w = _make_wcs()
+    ra = np.array([180.0, 180.05, 185.0, 0.0])
+    dec = np.array([30.0, 30.02, 35.0, -60.0])
+    trig = (np.radians(ra), np.sin(np.radians(dec)), np.cos(np.radians(dec)))
+    m_direct = ccd_candidate_mask(w, ra, dec, [0, 1000, 0, 1000])
+    m_trig = ccd_candidate_mask(w, ra, dec, [0, 1000, 0, 1000], _trig=trig)
+    np.testing.assert_array_equal(m_direct, m_trig)
+    assert m_direct[0] and not m_direct[-1]
+    assert ccd_candidate_mask(w, ra, dec, [0, 1000, 0, 1000], margin_frac=1e4).all()
+
+
+def test_public_api_is_clean_and_galsim_free():
+    import subprocess
+    import sys
+
+    import sourcier
+
+    assert sourcier.__all__ == sorted(sourcier.__all__)
+    assert "smooth" in sourcier.__all__
+    assert not hasattr(sourcier, "moments")
+    for name in sourcier.__all__:
+        assert hasattr(sourcier, name)
+    res = subprocess.run(
+        [sys.executable, "-c", "import sys, sourcier; assert 'galsim' not in sys.modules"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0

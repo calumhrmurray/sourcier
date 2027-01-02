@@ -309,3 +309,23 @@ def test_catalogue_file(tmp_path, ours):
     wcs = fits.Header(_header())
     assert abs(cat["YWIN_WORLD"] - (40 + (cat["YWIN_IMAGE"] - SIDE / 2) * 5.2e-5)).max() < 1e-4
     assert wcs["CRVAL1"] == 180.0
+
+
+def test_detect_exposure_matches_detect_image_and_returns_faint_centroids(scene):
+    image = scene[0][:512, :512]
+    weight = np.ones_like(image)
+    hdr = _header()
+    c1, l1, b1, n1 = script.detect_image(image, weight, hdr, GAUSS, **RULE)
+    c2, l2, b2, n2, faint_xy = script.detect_exposure(
+        image, weight, hdr, GAUSS, faint_nsigma=3.0, **RULE
+    )
+    np.testing.assert_array_equal(l1, l2)
+    np.testing.assert_array_equal(b1, b2)
+    np.testing.assert_array_equal(n1, n2)
+    for k in c1:
+        np.testing.assert_array_equal(c1[k], c2[k], err_msg=k)
+    assert faint_xy is not None and len(faint_xy[0]) >= len(c1["NUMBER"])
+    _, _, _, _, faint_none = script.detect_exposure(
+        image, weight, hdr, GAUSS, faint_nsigma=None, **RULE
+    )
+    assert faint_none is None

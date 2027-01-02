@@ -202,3 +202,22 @@ def test_choose_on_an_empty_image():
         empty, np.zeros(0), np.zeros((20, 20), bool), np.zeros((20, 20))
     )
     assert labels.sum() == 0 and len(level) == 0 and len(status) == 0
+
+
+def test_choose_with_minarea_and_optional_level():
+    seg = np.zeros((30, 30), np.int32)
+    seg[5:8, 5:8] = 1
+    seg[20:23, 5:8] = 2
+    det = np.zeros(seg.shape, bool)
+    det[6, 6:8] = True  # only 2 px -> dropped at minarea=3
+    det[21, 5:8] = True  # 3 px -> keeps label 2
+    det[15, 22:25] = True  # 3 px -> new object
+    det[25, 25] = True  # 1 px -> dropped at minarea=3
+    img = det.astype(np.float32)
+
+    labels, level, status = ch.choose(seg, None, det, img, minarea=3)
+    np.testing.assert_array_equal(level, [0.0, 0.0])
+    np.testing.assert_array_equal(status, [ch.DET_OWN, ch.DET_NEW])
+    assert (labels[5:8, 5:8] == ch.NO_ROW).all()
+    assert (labels[20:23, 5:8] == 1).all()
+    assert (labels == 2).sum() == 21

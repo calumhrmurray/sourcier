@@ -5,7 +5,7 @@ Left side: two slightly offset cards from a real simulated image run through
 locations with ``+``) and the compact-filter separation card (bottom-right,
 showing separated footprints/ellipses across big galaxies, edge-on discs,
 spirals, companions in halos, close pairs, and faint sources).
-Right side: serif wordmark and subtitle on warm paper (no rainbow bar).
+Right side: serif wordmark and subtitle on warm paper.
 """
 
 from pathlib import Path
@@ -199,7 +199,7 @@ def main():
         ]
         print(f"  {name:18s}: " + "; ".join(rows))
 
-    # Warm amber-gold-on-deep-sepia colormap inspired by cover.png
+    # Warm amber-gold-on-deep-sepia colormap for the galaxy image card
     amber_cmap = LinearSegmentedColormap.from_list(
         "sourcier_amber",
         ["#0c0805", "#2d1607", "#7c3810", "#d47926", "#f8c96b", "#fff9ea"],
@@ -322,7 +322,7 @@ def main():
         labelpad=6,
     )
 
-    # --- Right side: crisp serif wordmark + italic subtitle (NO rainbow bar) ---
+    # --- Right side: serif wordmark + italic subtitle ---
     fig.text(
         0.525,
         0.56,

@@ -33,11 +33,9 @@ from scipy.spatial import cKDTree
 
 # How far a peak must stand above its saddle to be an object, in sigma of the
 # filtered noise.
-# @sc [decision:detection.deblending_policy]
 DEPTH = 2.0
 
 # Slope of the wings that brighter objects are given beyond their footprints.
-# @sc [decision:detection.spurious_detection_cleaning]
 WING_BETA = 2.0
 
 # Fewest pixels of a footprint.
@@ -142,17 +140,8 @@ def _eval_smooth_mesh(mesh, size, shape):
     return out.astype(np.float32)
 
 
-def _smooth_map(mesh, size, shape, width):
-    """A mesh's map: empty meshes take the mean of the nearest filled ones, a median filter of
-    ``width`` meshes, natural cubic splines between the meshes' centres."""
-    return _eval_smooth_mesh(_prepare_mesh(mesh, width), size, shape)
-
-
 def sky(image, weight, size, width=3):
     """The sky of an image.
-
-    @sc [decision:detection.background_model]
-    @sc [decision:detection.weight_map_usage]
 
     Parameters
     ----------
@@ -175,8 +164,8 @@ def sky(image, weight, size, width=3):
     ratio = noise ** 2 * typical
     ratio = ratio[np.isfinite(ratio) & (ratio > 0)]
     return (
-        _smooth_map(level, size, image.shape, width),
-        _smooth_map(noise, size, image.shape, width),
+        _eval_smooth_mesh(_prepare_mesh(level, width), size, image.shape),
+        _eval_smooth_mesh(_prepare_mesh(noise, width), size, image.shape),
         float(np.median(ratio)) if ratio.size else 1.0,
     )
 
@@ -197,8 +186,6 @@ def smooth(image, var, kernel):
     and a bad column does not split it. Where more than half of the filter's
     weight is on pixels without data, a bad pixel is as significant as the
     light around it but fainter, so no peak lies inside a masked area.
-
-    @sc [decision:detection.zero_weight_interpolation]
 
     Parameters
     ----------
@@ -443,7 +430,6 @@ def wings(labels, peaks, height, threshold, beta=WING_BETA):
 
 
 # Annulus [pixels] whose median is the light an object stands on.
-# @sc [decision:detection.spurious_detection_cleaning]
 RING = 7, 11
 
 
@@ -527,11 +513,8 @@ def detect(filt, noise, nsigma, **rule):
 # SExtractor's apertures, in units of the footprint's elliptical radius: how far
 # the Kron radius and the growth curve are measured, and the Kron aperture as a
 # multiple of the Kron radius, with its smallest value.
-# @sc [decision:detection.photometry_parameters]
 REACH = 6.0
-# @sc [decision:detection.photometry_parameters]
 KRON_FACTOR = 2.5
-# @sc [decision:detection.photometry_parameters]
 KRON_MIN = 3.5
 GROWTH_STEPS, GROWTH_FINE = 64, 5
 
@@ -544,8 +527,6 @@ def _light(image, level, var, labels, own, y, x, cy, cx):
     """Light above ``level`` and noise variance of a pixel, and whether they are
     its own. A pixel of another object or without data takes those of the pixel opposite
     the centre ``(cy, cx)``, or nothing if that one is no better.
-
-    @sc [decision:detection.blend_photometry_mask_type]
     """
     ny, nx = image.shape
     lab = labels[y, x]
@@ -570,11 +551,8 @@ def _box(cy, cx, ry, rx, shape):
 
 
 @njit(cache=True)
-def _kron(image, level, var, labels, own, cy, cx, cyy, cxx, cxy, gain):
+def _kron(image, level, var, labels, own, cy, cx, cyy, cxx, cxy, ry, rx, gain):
     """Kron flux, its variance, and the ``FLAGS`` it raises."""
-    # Half-sizes of the ellipse of unit radius.
-    ry = 1 / np.sqrt(cyy - cxy * cxy / (4 * cxx))
-    rx = 1 / np.sqrt(cxx - cxy * cxy / (4 * cyy))
     flags = 0
     y0, y1, x0, x1, cut = _box(cy, cx, REACH * ry, REACH * rx, image.shape)
     if cut:
@@ -766,7 +744,8 @@ def _measure(image, var, labels, levels, moments, box, touches, gain, saturation
         if b[0] == 0 or b[2] == 0 or b[1] == ny - 1 or b[3] == nx - 1:
             flag |= TRUNCATED
         flux, noise, more = _kron(
-            image, level, var, labels, own, cy, cx, cyy, cxx, cxy, gain
+            image, level, var, labels, own, cy, cx, cyy, cxx, cxy,
+            np.sqrt(yy), np.sqrt(xx), gain,
         )
         flag |= more
         radius = _half_light(

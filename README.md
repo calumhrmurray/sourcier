@@ -13,8 +13,6 @@ Matched filtering with the PSF is standard for faint point-like source detection
 
 ```bash
 pip install .
-# With GalSim (optional, for `sourcier.moments()`):
-pip install ".[psf]"
 ```
 
 ## Acknowledgments

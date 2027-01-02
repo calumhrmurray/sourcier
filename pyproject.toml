@@ -29,7 +29,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-psf = ["galsim>=2.4"]
 dev = ["pytest>=7.0", "galsim>=2.4", "sep>=1.2"]
 
 [project.urls]

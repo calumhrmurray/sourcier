@@ -1,15 +1,13 @@
 """FILTER MADE FROM THE COADD'S PSF.
 
 The coadd cross-correlated with its local PSF (:func:`psf_filtered`) decides
-which objects of a tile exist (:mod:`~sourcier.choice`),
-while a round Gaussian (``KERNEL_FILE``) draws their outlines and splits
-blends.
+which objects of a tile exist (:mod:`~sourcier.choice`), while a compact round
+Gaussian draws their outlines and splits blends.
 
-The coadd PSF at a tile position is the unweighted mean of the exposures' PSFs
-there, each evaluated at the position's CCD pixel by ``eval_psf``,
-with the acceptance gates of the shape fit, and resampled onto the tile's pixels
-through the local Jacobian of the two WCSs, which carries the CCD's flip and
-rotation relative to the tile.
+The coadd PSF at a tile position is the mean of the covering exposures' PSFs
+evaluated at the position's CCD pixel by ``eval_psf`` and resampled onto the
+tile's pixels through the local Jacobian of the two WCSs, which carries the
+CCD's flip and rotation relative to the tile.
 
 Array convention: ``kernel[iy, ix]`` with ``iy`` increasing with tile ``y``.
 """
@@ -18,19 +16,45 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from astropy.wcs.wcs import InvalidCoordinateError
+from numba import get_num_threads
 from scipy import ndimage
 from scipy.fft import irfft2, next_fast_len, rfft2
 from scipy.optimize import nnls
 
-from ._runtime import claimed
 from .geometry import active_ccd_bounds, ccd_candidate_mask
 
 
-def _default_eval_psf(psf_path, pos, **kwargs):
-    raise ValueError(
-        "No eval_psf callable was provided. Pass eval_psf=<callable> "
-        "(e.g. evaluate_psfex from the PSF measurement package)."
-    )
+def _require_eval_psf(eval_psf):
+    if eval_psf is None:
+        raise ValueError("eval_psf callable is required")
+
+
+def _ccd_bounds(c, ccd_size):
+    """Return ``(xlo, xhi, ylo, yhi)`` bounds in 0-based CCD pixels."""
+    cny, cnx = c["shape"]
+    if ccd_size is not None:
+        return tuple(float(v) for v in active_ccd_bounds((cnx, cny), ccd_size))
+    return 0.0, float(cnx - 1), 0.0, float(cny - 1)
+
+
+def _project_ccds(ccds, ra, dec, ccd_size=None):
+    """Yield ``(ci, ccd, near, px, py, bounds)`` for each CCD covering ``(ra, dec)``."""
+    if len(ra) == 0:
+        return
+    ra_r, dec_r = np.radians(ra), np.radians(dec)
+    trig = (ra_r, np.sin(dec_r), np.cos(dec_r))
+    for ci, c in enumerate(ccds):
+        bounds = _ccd_bounds(c, ccd_size)
+        near = np.flatnonzero(
+            ccd_candidate_mask(c["wcs"], ra, dec, bounds, _trig=trig)
+        )
+        if len(near) == 0:
+            continue
+        try:
+            px, py = c["wcs"].all_world2pix(ra[near], dec[near], 0, quiet=True)
+        except InvalidCoordinateError:
+            continue
+        yield ci, c, near, px, py, bounds
 
 
 def jacobians_batch(wcs, x, y, origin=0, h=1.0):
@@ -79,24 +103,6 @@ def to_tile_grid(stamp, j_ccd, j_tile, size):
     return out / out.sum()
 
 
-def moments(img):
-    """HSM adaptive moments of a stamp: g1, g2, sigma (px); NaN on failure."""
-    try:
-        import galsim
-    except ImportError as exc:
-        raise ImportError(
-            "galsim is required for sourcier.moments(); install with `pip install \"sourcier[psf]\"`."
-        ) from exc
-    try:
-        m = galsim.hsm.FindAdaptiveMom(
-            galsim.Image(np.ascontiguousarray(img), scale=1.0),
-            strict=True,
-        )
-        return m.observed_shape.g1, m.observed_shape.g2, m.moments_sigma
-    except (galsim.errors.GalSimHSMError, RuntimeError):
-        return np.nan, np.nan, np.nan
-
-
 def coadd_psf_grid(
     tile_wcs,
     tile_shape,
@@ -108,37 +114,39 @@ def coadd_psf_grid(
     reserve_verdict=True,
     eval_psf=None,
 ):
-    """The coadd PSF on an n_grid x n_grid lattice of tile positions.
+    """The coadd PSF on an ``n_grid x n_grid`` lattice of tile positions.
 
     Parameters
     ----------
     tile_wcs : astropy.wcs.WCS
         The tile's WCS
     tile_shape : tuple
-        (ny, nx) of the tile image
+        ``(ny, nx)`` of the tile image
     ccds : list of dict
         One per exposure CCD: ``exp``, ``ccd``, ``wcs`` (astropy WCS of the
-        CCD), ``shape`` (ny, nx) and ``psf_path`` (path to ``.psf`` file)
+        CCD), ``shape`` ``(ny, nx)`` and ``psf_path``
     n_grid : int
         Lattice points per side (cell centres)
     size : int
         Side of the tile-pixel stamps, odd
     star_thresh : int, optional
-        Minimum ACCEPTED stars for a PSFEx model (default 22)
+        Minimum accepted stars for a PSF model (default 22)
     chi2_thresh : float, optional
-        Maximum CHI2 for a PSFEx model (default 2.0)
+        Maximum chi2 for a PSF model (default 2.0)
     reserve_verdict : bool, optional
-        Reject models with ``RSV_OK = False`` (default True)
+        Reject models failing reserve-star checks (default True)
+    eval_psf : callable
+        Evaluates ``(psf_path, pos, star_thresh=..., chi2_thresh=..., reserve_verdict=...)``
+        at 1-indexed CCD positions and returns an ``(N, s, s)`` array or a non-array rejection
 
     Returns
     -------
     dict
-        ``x``, ``y`` (tile pixels, 0-indexed), ``psf`` (n, size, size) mean
+        ``x``, ``y`` (tile pixels, 0-indexed), ``psf`` ``(n, size, size)`` mean
         over covering exposures (NaN where none), ``n_exp`` per point and
         ``n_ccd_models``
     """
-    if eval_psf is None:
-        eval_psf = _default_eval_psf
+    _require_eval_psf(eval_psf)
     ny, nx = tile_shape
     gx = (np.arange(n_grid) + 0.5) * nx / n_grid
     gy = (np.arange(n_grid) + 0.5) * ny / n_grid
@@ -148,14 +156,8 @@ def coadd_psf_grid(
     acc = np.zeros((len(X), size, size))
     nexp = {}
     n_ccd_models = 0
-    for c in ccds:
-        cny, cnx = c["shape"]
-        # Far from the CCD its WCS has no inverse.
-        near = np.flatnonzero(ccd_candidate_mask(c["wcs"], ra, dec, [0, cnx, 0, cny]))
-        if len(near) == 0:
-            continue
-        cx, cy = c["wcs"].all_world2pix(ra[near], dec[near], 0, quiet=True)
-        inside = (cx > 0) & (cx < cnx - 1) & (cy > 0) & (cy < cny - 1)
+    for _, c, near, cx, cy, (xlo, xhi, ylo, yhi) in _project_ccds(ccds, ra, dec):
+        inside = (cx > xlo) & (cx < xhi) & (cy > ylo) & (cy < yhi)
         if not inside.any():
             continue
         idx, cx, cy = near[inside], cx[inside], cy[inside]
@@ -175,8 +177,7 @@ def coadd_psf_grid(
             acc[i] += to_tile_grid(stamps[k], jc_all[k], jt_all[i], size)
             nexp.setdefault(i, set()).add(c["exp"])
     n = np.array([len(nexp.get(i, ())) for i in range(len(X))])
-    # each exposure covers a point at most once (CCDs do not overlap), so the
-    # count of covering CCDs is the count of exposures
+    # Each exposure covers a point at most once (CCDs do not overlap).
     with np.errstate(invalid="ignore"):
         psf = acc / np.where(n > 0, n, np.nan)[:, None, None]
     return dict(
@@ -313,15 +314,13 @@ def psf_filtered(img, weight, grid, size=15):
                 )
         out[r0:r1, c0:c1] = acc
 
-    with ThreadPoolExecutor(claimed()) as pool:
+    with ThreadPoolExecutor(get_num_threads()) as pool:
         list(pool.map(fill, cells))
     return out
 
 
 def tile_filtered(image, weight, wcs, ccds, **gates):
     """A tile's PSF-filtered image and mean PSF.
-
-    @sc [decision:detection.detection_kernel]
 
     Parameters
     ----------
@@ -332,7 +331,7 @@ def tile_filtered(image, weight, wcs, ccds, **gates):
     ccds : list of dict
         The exposures' CCDs (each with ``exp``, ``ccd``, ``wcs``, ``shape``, ``psf_path``)
     gates
-        ``star_thresh`` and ``chi2_thresh`` of :func:`coadd_psf_grid`
+        Keyword arguments forwarded to :func:`coadd_psf_grid` (including ``eval_psf``)
 
     Returns
     -------
@@ -348,14 +347,6 @@ def tile_filtered(image, weight, wcs, ccds, **gates):
     mean = grid["psf"][covered].mean(axis=0)
     mean /= mean.sum()
     return psf_filtered(image, weight, grid), mean
-
-
-def _ccd_bounds(c, ccd_size):
-    """Return ``(xlo, xhi, ylo, yhi)`` bounds in 0-based CCD pixels."""
-    cny, cnx = c["shape"]
-    if ccd_size is not None:
-        return tuple(float(v) for v in active_ccd_bounds((cnx, cny), ccd_size))
-    return 0.0, float(cnx - 1), 0.0, float(cny - 1)
 
 
 def solve_coadd_exposure_weights(
@@ -382,8 +373,9 @@ def solve_coadd_exposure_weights(
     exps = list(dict.fromkeys(c["exp"] for c in ccds))
     exp_idx = {e: i for i, e in enumerate(exps)}
     n_exp = len(exps)
+    empty_info = dict(n_regions=0, rank=0, n_exp=n_exp, rel_resid=float("nan"))
     if n_exp == 0:
-        return {}, dict(n_regions=0, rank=0, n_exp=0, rel_resid=float("nan"))
+        return {}, empty_info
 
     fscales_by_exp = [[] for _ in range(n_exp)]
     for c in ccds:
@@ -395,11 +387,9 @@ def solve_coadd_exposure_weights(
         dtype=np.float64,
     )
     fallback = 1.0 / np.maximum(fscales, 1e-6)
+    fallback_result = ({e: float(w) for e, w in zip(exps, fallback)}, empty_info)
     if tile_weight is None:
-        return (
-            {e: float(w) for e, w in zip(exps, fallback)},
-            dict(n_regions=0, rank=0, n_exp=n_exp, rel_resid=float("nan")),
-        )
+        return fallback_result
 
     ny, nx = tile_weight.shape
     mx = min(100.0, 0.05 * nx)
@@ -411,29 +401,17 @@ def solve_coadd_exposure_weights(
     w_pix = np.asarray(tile_weight[iy, ix], dtype=np.float64)
     pos = np.isfinite(w_pix) & (w_pix > 0.0)
     if not np.any(pos):
-        return (
-            {e: float(w) for e, w in zip(exps, fallback)},
-            dict(n_regions=0, rank=0, n_exp=n_exp, rel_resid=float("nan")),
-        )
+        return fallback_result
     X, Y, w_pix = X[pos], Y[pos], w_pix[pos]
     ra, dec = tile_wcs.all_pix2world(X, Y, 0)
-    trig = (np.radians(ra), np.sin(np.radians(dec)), np.cos(np.radians(dec)))
 
     cov = np.zeros((len(X), n_exp), dtype=np.bool_)
     near_edge = np.zeros(len(X), dtype=np.bool_)
-    for c in ccds:
+    for _, c, near, px, py, (xlo, xhi, ylo, yhi) in _project_ccds(
+        ccds, ra, dec, ccd_size
+    ):
         ei = exp_idx[c["exp"]]
-        xlo, xhi, ylo, yhi = _ccd_bounds(c, ccd_size)
         pad = min(5.0, 0.02 * min(xhi - xlo, yhi - ylo))
-        near = np.flatnonzero(
-            ccd_candidate_mask(c["wcs"], ra, dec, [xlo, xhi, ylo, yhi], _trig=trig)
-        )
-        if len(near) == 0:
-            continue
-        try:
-            px, py = c["wcs"].all_world2pix(ra[near], dec[near], 0, quiet=True)
-        except InvalidCoordinateError:
-            continue
         inside_in = (
             (px >= xlo + pad)
             & (px <= xhi - pad)
@@ -478,10 +456,7 @@ def solve_coadd_exposure_weights(
         rows_wt.append(np.sqrt(float(cnt)))
 
     if not rows_a:
-        return (
-            {e: float(w) for e, w in zip(exps, fallback)},
-            dict(n_regions=0, rank=0, n_exp=n_exp, rel_resid=float("nan")),
-        )
+        return fallback_result
 
     a_mat = np.asarray(rows_a, dtype=np.float64)
     y_vec = np.asarray(rows_y, dtype=np.float64)
@@ -531,10 +506,9 @@ def coadd_r_psfs(
     Objects are grouped by ``(covering_exposures, spatial_cell)`` so no group
     straddles an exposure seeing jump or CCD gap. Each group is evaluated at
     its medoid object (guaranteed to lie on every covering exposure's CCD),
-    each covering CCD's fitted model is optionally extended via ``wing_fn`` so
-    photometry and shapes share one PSF, resampled onto the tile grid preserving
-    flux per unit sky area, and summed with the additive coadd weights from
-    :func:`solve_coadd_exposure_weights`.
+    each covering CCD's fitted model is optionally extended via ``wing_fn``,
+    resampled onto the tile grid preserving flux per unit sky area, and summed
+    with the additive coadd weights from :func:`solve_coadd_exposure_weights`.
 
     Parameters
     ----------
@@ -549,19 +523,23 @@ def coadd_r_psfs(
     x_pix, y_pix : numpy.ndarray
         0-indexed tile pixel positions of all catalogue objects.
     ccd_size : sequence of 4 numbers, optional
-        Active CCD bounds ``[xlo, xhi, ylo, yhi]`` matching ``epochs``.
+        Active CCD bounds ``[xlo, xhi, ylo, yhi]``.
     size : int, optional
         Odd PSF stamp side [pixels], default ``41``.
     n_cell : int, optional
         Spatial cells per side within each exposure subset, default ``10``
         (coarsened to ``5`` if a deep overlap exceeds ``max_groups``).
     max_groups : int, optional
-        Target ceiling on PSF groups so pooled Tractor PSFs stay in one XLA
-        bucket, default ``480``.
+        Target ceiling on PSF groups, default ``480``.
     wing : bool, optional
-        Extend each exposure PSF with ``with_wing`` and record per-group
+        Extend each exposure PSF with ``wing_fn`` and record per-group
         ``wing_scale = 1 / f_in`` normalizing the ``size x size`` core to the
-        full ``WING_SIZE x WING_SIZE`` winged PSF, default ``True``.
+        full winged PSF, default ``True``.
+    eval_psf : callable
+        Evaluates ``(psf_path, pos, star_thresh=..., chi2_thresh=..., reserve_verdict=...)``
+        at 1-indexed CCD positions.
+    wing_fn : callable, optional
+        Extends a stack of PSF stamps with outer wings; required when ``wing=True``.
 
     Returns
     -------
@@ -573,12 +551,10 @@ def coadd_r_psfs(
         Returns ``None`` if ``ccds`` or ``x_pix`` is empty or no model covers
         any object.
     """
-    if eval_psf is None:
-        eval_psf = _default_eval_psf
+    _require_eval_psf(eval_psf)
     if wing and wing_fn is None:
         raise ValueError(
-            "wing=True requires a wing_fn callable (e.g. extending PSF "
-            "stamps with power-law wings); pass wing=False or wing_fn=..."
+            "wing=True requires a wing_fn callable; pass wing=False or wing_fn=..."
         )
     x_arr = np.asarray(x_pix, dtype=np.float64)
     y_arr = np.asarray(y_pix, dtype=np.float64)
@@ -601,55 +577,23 @@ def coadd_r_psfs(
             x_arr[finite], y_arr[finite], 0
         )
     fin_idx = np.flatnonzero(finite)
-    ra_f, dec_f = ra[fin_idx], dec[fin_idx]
-    trig = (
-        np.radians(ra_f),
-        np.sin(np.radians(dec_f)),
-        np.cos(np.radians(dec_f)),
-    )
 
-    cov = np.zeros((n_obj, n_exp), dtype=np.bool_)
     ccd_of = np.full((n_obj, n_exp), -1, dtype=np.int32)
-    for ci, c in enumerate(ccds):
-        if len(fin_idx) == 0:
-            break
-        ei = exp_idx[c["exp"]]
-        xlo, xhi, ylo, yhi = _ccd_bounds(c, ccd_size)
-        near_f = np.flatnonzero(
-            ccd_candidate_mask(
-                c["wcs"], ra_f, dec_f, [xlo, xhi, ylo, yhi], _trig=trig
-            )
-        )
-        if len(near_f) == 0:
-            continue
-        try:
-            px, py = c["wcs"].all_world2pix(
-                ra_f[near_f], dec_f[near_f], 0, quiet=True
-            )
-        except InvalidCoordinateError:
-            continue
+    for ci, c, near_f, px, py, (xlo, xhi, ylo, yhi) in _project_ccds(
+        ccds, ra[fin_idx], dec[fin_idx], ccd_size
+    ):
         on = (px > xlo) & (px < xhi) & (py > ylo) & (py < yhi)
         if on.any():
-            hit = fin_idx[near_f[on]]
-            cov[hit, ei] = True
-            ccd_of[hit, ei] = ci
+            ccd_of[fin_idx[near_f[on]], exp_idx[c["exp"]]] = ci
 
-    if eval_psf is None:
-        eval_psf = _default_eval_psf
     ny, nx = tile_shape
-    packed_cov = np.packbits(cov, axis=1)
+    packed_cov = np.packbits(ccd_of >= 0, axis=1)
+    x_clean = np.where(finite, x_arr, 0.0)
+    y_clean = np.where(finite, y_arr, 0.0)
 
     def _group(nc):
-        cx = np.where(
-            finite,
-            np.clip((np.nan_to_num(x_arr) / nx * nc).astype(np.int32), 0, nc - 1),
-            0,
-        )
-        cy = np.where(
-            finite,
-            np.clip((np.nan_to_num(y_arr) / ny * nc).astype(np.int32), 0, nc - 1),
-            0,
-        )
+        cx = np.clip((x_clean / nx * nc).astype(np.int32), 0, nc - 1)
+        cy = np.clip((y_clean / ny * nc).astype(np.int32), 0, nc - 1)
         cell = (cy * nc + cx).astype(np.uint16)
         key = np.hstack([packed_cov, cell.view(np.uint8).reshape(n_obj, 2)])
         _, inv_g, cnt_g = np.unique(

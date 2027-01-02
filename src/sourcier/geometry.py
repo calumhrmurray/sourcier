@@ -6,72 +6,53 @@ import numpy as np
 def ccd_candidate_mask(
     w, ra, dec, ccd_size, margin_frac=0.5, *, _trig=None
 ):
-    """CCD Candidate Mask.
+    """Flag catalogue positions that lie near a CCD's sky footprint.
 
-    Flag catalogue positions that lie near a CCD's sky footprint.
-
-    @sc [decision:detection.epoch_membership_ccd_bounds,label:invariant] tile-candidate-mask-is-superset
-    The mask only prefilters the strict CCD_SIZE test in
-    :func:`epochs`; it must keep every position that test could
-    accept. Tightening it (margin, radius) silently drops epochs and lowers
-    N_EPOCH instead of just skipping divergent WCS inversions.
-
-    The footprint is obtained by forward-projecting (pixel to world) the
-    CCD centre and corners, which is always well defined.  The returned
-    mask selects positions within the corner radius plus a fractional
-    margin; only those need the (iterative, and potentially divergent)
-    inverse projection in :func:`epochs`.
+    Forward-projects the CCD centre and corners to sky coordinates and selects
+    positions within the corner radius plus ``margin_frac``, prefiltering
+    before inverse WCS projection so divergent off-CCD inversions are skipped
+    while keeping every position inside ``ccd_size``.
 
     Parameters
     ----------
     w : astropy.wcs.WCS
         Single-CCD WCS
-    ra : numpy.ndarray
-        Right ascension values in degrees
-    dec : numpy.ndarray
-        Declination values in degrees
-    ccd_size : list
+    ra, dec : numpy.ndarray
+        Right ascension and declination in degrees
+    ccd_size : sequence of 4 numbers
         CCD pixel bounds ``[xmin, xmax, ymin, ymax]``
     margin_frac : float, optional
-        Fractional margin added to the footprint radius; default is
-        ``0.5``
+        Fractional margin added to the footprint radius (default ``0.5``)
 
     Returns
     -------
     numpy.ndarray
         Boolean mask over the input positions
-
     """
-    xmin, xmax = int(ccd_size[0]), int(ccd_size[1])
-    ymin, ymax = int(ccd_size[2]), int(ccd_size[3])
+    xmin, xmax, ymin, ymax = (int(v) for v in ccd_size)
     corners_x = [xmin, xmin, xmax, xmax, (xmin + xmax) / 2.0]
     corners_y = [ymin, ymax, ymin, ymax, (ymin + ymax) / 2.0]
     c_ra, c_dec = w.all_pix2world(corners_x, corners_y, 0)
 
     ra0, dec0 = np.radians(c_ra[-1]), np.radians(c_dec[-1])
     sin_d0, cos_d0 = np.sin(dec0), np.cos(dec0)
-
-    def _sep(ra_a, dec_a):
-        return np.arccos(np.clip(
-            sin_d0 * np.sin(dec_a)
-            + cos_d0 * np.cos(dec_a) * np.cos(ra_a - ra0),
-            -1.0,
-            1.0,
-        ))
-
-    radius = max(
-        _sep(np.radians(c_ra[idx]), np.radians(c_dec[idx]))
-        for idx in range(4)
+    c_ra_r, c_dec_r = np.radians(c_ra[:4]), np.radians(c_dec[:4])
+    cos_corners = np.clip(
+        sin_d0 * np.sin(c_dec_r) + cos_d0 * np.cos(c_dec_r) * np.cos(c_ra_r - ra0),
+        -1.0,
+        1.0,
     )
-    cos_thresh = np.cos(radius * (1.0 + margin_frac))
+    thresh = float(np.max(np.arccos(cos_corners))) * (1.0 + margin_frac)
 
     if _trig is not None:
         ra_r, sin_dec, cos_dec = _trig
-        cos_sep = sin_d0 * sin_dec + cos_d0 * cos_dec * np.cos(ra_r - ra0)
-        return cos_sep > cos_thresh
-
-    ra_r, dec_r = np.radians(ra), np.radians(dec)
-    return _sep(ra_r, dec_r) < radius * (1.0 + margin_frac)
+    else:
+        ra_r, dec_r = np.radians(ra), np.radians(dec)
+        sin_dec, cos_dec = np.sin(dec_r), np.cos(dec_r)
+    if thresh >= np.pi:
+        return np.ones(np.shape(ra_r), dtype=bool)
+    cos_sep = sin_d0 * sin_dec + cos_d0 * cos_dec * np.cos(ra_r - ra0)
+    return cos_sep > np.cos(thresh)
 
 
 def active_ccd_bounds(shape_xy, ccd_size):
