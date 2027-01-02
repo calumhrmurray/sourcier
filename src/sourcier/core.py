@@ -439,6 +439,60 @@ def _eval_spline_x_f32(coeffs, x_starts, x_stops, dx, out):
 
 
 @njit(cache=True, parallel=True)
+def _eval_sub_spline_x_f32(src, coeffs, x_starts, x_stops, dx, out):
+    """Compute ``out = src - spline`` directly in float32 without a level buffer."""
+    ny = out.shape[0]
+    nseg = len(x_starts)
+    for y in prange(ny):
+        for s in range(nseg):
+            c0 = coeffs[y, s, 0]
+            c1 = coeffs[y, s, 1]
+            c2 = coeffs[y, s, 2]
+            c3 = coeffs[y, s, 3]
+            xs = x_starts[s]
+            xe = x_stops[s]
+            for x in range(xs, xe):
+                d = dx[x]
+                out[y, x] = src[y, x] - np.float32(((c0 * d + c1) * d + c2) * d + c3)
+
+
+@njit(cache=True, parallel=True)
+def _eval_noise_f_spline_f32(
+    coeffs_f, coeffs_0, x_starts, x_stops, dx, image_in, weight_in, scale_f32, out
+):
+    """Compute ``(spline_f / spline_0) * sqrt(scale / weight)`` in one pass."""
+    ny = out.shape[0]
+    nseg = len(x_starts)
+    f0 = np.float32(0.0)
+    f_inf = np.float32(np.inf)
+    f_nan = np.float32(np.nan)
+    for y in prange(ny):
+        for s in range(nseg):
+            f_c0 = coeffs_f[y, s, 0]
+            f_c1 = coeffs_f[y, s, 1]
+            f_c2 = coeffs_f[y, s, 2]
+            f_c3 = coeffs_f[y, s, 3]
+            n_c0 = coeffs_0[y, s, 0]
+            n_c1 = coeffs_0[y, s, 1]
+            n_c2 = coeffs_0[y, s, 2]
+            n_c3 = coeffs_0[y, s, 3]
+            xs = x_starts[s]
+            xe = x_stops[s]
+            for x in range(xs, xe):
+                w = weight_in[y, x]
+                if w > f0 and np.isfinite(image_in[y, x]):
+                    d = dx[x]
+                    nf = np.float32(((f_c0 * d + f_c1) * d + f_c2) * d + f_c3)
+                    n0 = np.float32(((n_c0 * d + n_c1) * d + n_c2) * d + n_c3)
+                    if n0 != f0:
+                        out[y, x] = (nf / n0) * np.sqrt(scale_f32 / w)
+                    else:
+                        out[y, x] = f_nan if nf == f0 else f_inf
+                else:
+                    out[y, x] = f_inf
+
+
+@njit(cache=True, parallel=True)
 def _repeat_col_f32(col, out):
     ny, nx = out.shape
     for y in prange(ny):
@@ -447,10 +501,8 @@ def _repeat_col_f32(col, out):
             out[y, x] = v
 
 
-def _eval_smooth_mesh(mesh, size, shape):
-    """Evaluate a prepared mesh (or None) on ``shape`` with natural cubic splines."""
-    if mesh is None:
-        return np.zeros(shape, np.float32)
+def _spline_x_parts(mesh, size, shape):
+    """Build per-row 1D cubic spline coefficients along axis 1 for ``mesh``."""
     ny, nx = shape
     my, mx = mesh.shape
     nodes_y = (np.arange(my) + 0.5) * size - 0.5
@@ -458,10 +510,8 @@ def _eval_smooth_mesh(mesh, size, shape):
         col_eval = CubicSpline(nodes_y, mesh, axis=0, bc_type="natural")(np.arange(ny))
     else:
         col_eval = np.repeat(mesh, ny, axis=0)
-    out = np.empty((ny, nx), np.float32)
     if mx == 1:
-        _repeat_col_f32(np.ascontiguousarray(col_eval[:, 0], np.float64), out)
-        return out
+        return None, np.ascontiguousarray(col_eval[:, 0], np.float64), None, None, None
     nodes_x = (np.arange(mx) + 0.5) * size - 0.5
     cs = CubicSpline(nodes_x, col_eval.T, axis=0, bc_type="natural")
     # cs.c has shape (4, mx - 1, ny); reorder to (ny, mx - 1, 4) for cache locality.
@@ -472,8 +522,190 @@ def _eval_smooth_mesh(mesh, size, shape):
     dx = xs - nodes_x[seg]
     x_starts = np.searchsorted(seg, np.arange(nseg), side="left").astype(np.int64)
     x_stops = np.searchsorted(seg, np.arange(nseg), side="right").astype(np.int64)
-    _eval_spline_x_f32(coeffs, x_starts, x_stops, dx, out)
+    return coeffs, None, x_starts, x_stops, dx
+
+
+def _eval_smooth_mesh(mesh, size, shape):
+    """Evaluate a prepared mesh (or None) on ``shape`` with natural cubic splines."""
+    if mesh is None:
+        return np.zeros(shape, np.float32)
+    coeffs, col, x_starts, x_stops, dx = _spline_x_parts(mesh, size, shape)
+    out = np.empty(shape, np.float32)
+    if coeffs is None:
+        _repeat_col_f32(col, out)
+    else:
+        _eval_spline_x_f32(coeffs, x_starts, x_stops, dx, out)
     return out
+
+
+def _eval_sub_smooth_mesh(src, mesh, size):
+    """Evaluate ``src - _eval_smooth_mesh(mesh, size, src.shape)`` in one pass."""
+    if mesh is None:
+        return np.array(src, dtype=np.float32, copy=True)
+    coeffs, col, x_starts, x_stops, dx = _spline_x_parts(mesh, size, src.shape)
+    if coeffs is None:
+        return (src - col[:, None].astype(np.float32)).astype(np.float32, copy=False)
+    out = np.empty(src.shape, np.float32)
+    _eval_sub_spline_x_f32(src, coeffs, x_starts, x_stops, dx, out)
+    return out
+
+
+def _eval_noise_f_from_meshes(noi_f_mesh, noi_mesh, size, image_in, weight_in, scale):
+    """Compute filtered noise map directly from prepared noise meshes."""
+    shape = image_in.shape
+    if noi_f_mesh is None or noi_mesh is None:
+        return np.zeros(shape, np.float32)
+    coeffs_f, col_f, x_starts, x_stops, dx = _spline_x_parts(noi_f_mesh, size, shape)
+    coeffs_0, col_0, _, _, _ = _spline_x_parts(noi_mesh, size, shape)
+    if coeffs_f is None or coeffs_0 is None:
+        nf = _eval_smooth_mesh(noi_f_mesh, size, shape)
+        n0 = _eval_smooth_mesh(noi_mesh, size, shape)
+        good = (weight_in > 0) & np.isfinite(image_in)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            var = np.where(good, np.float32(scale) / np.where(good, weight_in, 1), np.inf)
+            return (nf / n0 * np.sqrt(var)).astype(np.float32, copy=False)
+    out = np.empty(shape, np.float32)
+    _eval_noise_f_spline_f32(
+        coeffs_f, coeffs_0, x_starts, x_stops, dx,
+        image_in, weight_in, np.float32(scale), out,
+    )
+    return out
+
+
+@njit(cache=True, parallel=True)
+def _exact_median_f32_par(flat, n_threads):
+    """Exact median of a large 1D float32 array via 2-pass 16-bit histogram
+    without copying the full array."""
+    n = len(flat)
+    P = min(n_threads, max(n // 65536, 1))
+    uview = flat.view(np.uint32)
+    starts = np.empty(P + 1, np.int64)
+    for t in range(P):
+        starts[t] = (n * t) // P
+    starts[P] = n
+
+    sign_bit = np.uint32(0x80000000)
+    all_ones = np.uint32(0xFFFFFFFF)
+    abs_mask = np.uint32(0x7FFFFFFF)
+    exp_inf = np.uint32(0x7F800000)
+    hist = np.zeros((P, 65536), np.int64)
+    has_nan = np.zeros(P, np.bool_)
+    for t in prange(P):
+        s, e = starts[t], starts[t + 1]
+        for i in range(s, e):
+            u = uview[i]
+            if (u & abs_mask) > exp_inf:
+                has_nan[t] = True
+                break
+            if u == sign_bit:
+                u = np.uint32(0)
+            k = (u ^ sign_bit) if (u < sign_bit) else (u ^ all_ones)
+            hist[t, k >> np.uint32(16)] += 1
+
+    for t in range(P):
+        if has_nan[t]:
+            return np.nan
+
+    target_hi = n // 2
+    target_lo = (n - 1) // 2
+    cum = np.int64(0)
+    b_lo = -1
+    b_hi = -1
+    cum_before_hi = np.int64(0)
+    for b in range(65536):
+        c = np.int64(0)
+        for t in range(P):
+            c += hist[t, b]
+        if c == 0:
+            continue
+        if b_lo < 0 and cum + c > target_lo:
+            b_lo = b
+        if b_hi < 0 and cum + c > target_hi:
+            b_hi = b
+            cum_before_hi = cum
+            break
+        cum += c
+
+    mask16 = np.uint32(0xFFFF)
+    if b_lo == b_hi:
+        b_u = np.uint32(b_hi)
+        lo_hist = np.zeros((P, 65536), np.int64)
+        for t in prange(P):
+            s, e = starts[t], starts[t + 1]
+            for i in range(s, e):
+                u = uview[i]
+                if u == sign_bit:
+                    u = np.uint32(0)
+                k = (u ^ sign_bit) if (u < sign_bit) else (u ^ all_ones)
+                if (k >> np.uint32(16)) == b_u:
+                    lo_hist[t, k & mask16] += 1
+        r_lo = target_lo - cum_before_hi
+        r_hi = target_hi - cum_before_hi
+        acc = np.int64(0)
+        l_lo = -1
+        l_hi = -1
+        for lb in range(65536):
+            c = np.int64(0)
+            for t in range(P):
+                c += lo_hist[t, lb]
+            if c == 0:
+                continue
+            if l_lo < 0 and acc + c > r_lo:
+                l_lo = lb
+            if l_hi < 0 and acc + c > r_hi:
+                l_hi = lb
+                break
+            acc += c
+        k_lo = (np.uint32(b_lo) << np.uint32(16)) | np.uint32(l_lo)
+        k_hi = (np.uint32(b_hi) << np.uint32(16)) | np.uint32(l_hi)
+    else:
+        blo_u = np.uint32(b_lo)
+        bhi_u = np.uint32(b_hi)
+        max_lo = np.zeros(P, np.uint32)
+        min_hi = np.full(P, np.uint32(0xFFFF), np.uint32)
+        for t in prange(P):
+            s, e = starts[t], starts[t + 1]
+            ml = np.uint32(0)
+            mh = np.uint32(0xFFFF)
+            for i in range(s, e):
+                u = uview[i]
+                if u == sign_bit:
+                    u = np.uint32(0)
+                k = (u ^ sign_bit) if (u < sign_bit) else (u ^ all_ones)
+                hi_part = k >> np.uint32(16)
+                if hi_part == blo_u:
+                    lp = k & mask16
+                    if lp > ml:
+                        ml = lp
+                elif hi_part == bhi_u:
+                    lp = k & mask16
+                    if lp < mh:
+                        mh = lp
+            max_lo[t] = ml
+            min_hi[t] = mh
+        l_lo_u = np.uint32(0)
+        l_hi_u = np.uint32(0xFFFF)
+        for t in range(P):
+            if max_lo[t] > l_lo_u:
+                l_lo_u = max_lo[t]
+            if min_hi[t] < l_hi_u:
+                l_hi_u = min_hi[t]
+        k_lo = (blo_u << np.uint32(16)) | l_lo_u
+        k_hi = (bhi_u << np.uint32(16)) | l_hi_u
+
+    u_pair = np.empty(2, np.uint32)
+    u_pair[0] = (k_lo ^ sign_bit) if (k_lo >= sign_bit) else (k_lo ^ all_ones)
+    u_pair[1] = (k_hi ^ sign_bit) if (k_hi >= sign_bit) else (k_hi ^ all_ones)
+    f_pair = u_pair.view(np.float32)
+    return 0.5 * (float(f_pair[0]) + float(f_pair[1]))
+
+
+def _exact_median_f32(arr):
+    """Exact float32 median with O(1) extra memory for large arrays."""
+    flat = np.ascontiguousarray(arr, np.float32).ravel()
+    if flat.size <= 1_000_000:
+        return float(np.median(flat))
+    return float(_exact_median_f32_par(flat, max(int(get_num_threads()), 1)))
 
 
 def _smooth_map(mesh, size, shape, width):
@@ -2169,6 +2401,66 @@ def _half_light(image, level, var, labels, own, cy, cx, flux, limit):
                     if i_lo < GROWTH_STEPS:
                         growth[i_lo] += value
                     continue
+                if i_hi == i_lo + 1:
+                    t1 = float(i_hi * i_hi)
+                    sub_val = value * sub_scale
+                    fx0 = (dx - 0.4) * inv_step
+                    fx1 = (dx - 0.2) * inv_step
+                    fx2 = dx * inv_step
+                    fx3 = (dx + 0.2) * inv_step
+                    fx4 = (dx + 0.4) * inv_step
+                    fx02 = fx0 * fx0
+                    fx12 = fx1 * fx1
+                    fx22 = fx2 * fx2
+                    fx32 = fx3 * fx3
+                    fx42 = fx4 * fx4
+                    c_lo = 0
+                    for fy_s2 in (fy02, fy12, fy22, fy32, fy42):
+                        if fy_s2 + fx02 < t1:
+                            c_lo += 1
+                        if fy_s2 + fx12 < t1:
+                            c_lo += 1
+                        if fy_s2 + fx22 < t1:
+                            c_lo += 1
+                        if fy_s2 + fx32 < t1:
+                            c_lo += 1
+                        if fy_s2 + fx42 < t1:
+                            c_lo += 1
+                    if i_lo < GROWTH_STEPS:
+                        growth[i_lo] += c_lo * sub_val
+                    if i_hi < GROWTH_STEPS:
+                        growth[i_hi] += (25 - c_lo) * sub_val
+                    continue
+                if i_hi == i_lo + 2:
+                    t1 = float((i_lo + 1) * (i_lo + 1))
+                    t2 = float(i_hi * i_hi)
+                    sub_val = value * sub_scale
+                    fx0 = (dx - 0.4) * inv_step
+                    fx1 = (dx - 0.2) * inv_step
+                    fx2 = dx * inv_step
+                    fx3 = (dx + 0.2) * inv_step
+                    fx4 = (dx + 0.4) * inv_step
+                    fx02 = fx0 * fx0
+                    fx12 = fx1 * fx1
+                    fx22 = fx2 * fx2
+                    fx32 = fx3 * fx3
+                    fx42 = fx4 * fx4
+                    c0 = 0
+                    c1 = 0
+                    for fy_s2 in (fy02, fy12, fy22, fy32, fy42):
+                        for fx_s2 in (fx02, fx12, fx22, fx32, fx42):
+                            s = fy_s2 + fx_s2
+                            if s < t1:
+                                c0 += 1
+                            elif s < t2:
+                                c1 += 1
+                    if i_lo < GROWTH_STEPS:
+                        growth[i_lo] += c0 * sub_val
+                    if i_lo + 1 < GROWTH_STEPS:
+                        growth[i_lo + 1] += c1 * sub_val
+                    if i_hi < GROWTH_STEPS:
+                        growth[i_hi] += (25 - c0 - c1) * sub_val
+                    continue
             sub_val = value * sub_scale
             fx0 = (dx - 0.4) * inv_step
             fx1 = (dx - 0.2) * inv_step
@@ -2484,6 +2776,36 @@ def _measure(image, var, labels, levels, moments, box, touches, gain, saturation
     return out, flags
 
 
+def _measure_from_moments(
+    image, var, labels, level, moments, box, touches, *, gain=0.0, saturation=np.inf
+):
+    n = len(level)
+    out, flags = _measure(
+        image, var, labels, level, moments, box, touches, float(gain),
+        float(saturation),
+    )
+    y, x, yy, xx, xy, win, win_err, auto, auto_err, radius, fwhm = out.T
+    return {
+        "NUMBER": np.arange(1, n + 1, dtype=np.int32),
+        "X_IMAGE": moments[:, 2] + 1,
+        "Y_IMAGE": moments[:, 1] + 1,
+        "XWIN_IMAGE": x + 1,
+        "YWIN_IMAGE": y + 1,
+        "X2WIN_IMAGE": xx,
+        "Y2WIN_IMAGE": yy,
+        "XYWIN_IMAGE": xy,
+        "FLUX_WIN": win,
+        "FLUXERR_WIN": win_err,
+        "SNR_WIN": win / np.where(win_err > 0, win_err, np.inf),
+        "FLUX_AUTO": auto,
+        "FLUXERR_AUTO": auto_err,
+        "FLUX_RADIUS": radius,
+        "FWHM_IMAGE": fwhm,
+        "FLAGS": flags[:, 0],
+        "FLAGS_WIN": flags[:, 1],
+    }
+
+
 def measure(image, var, labels, level, filt, *, gain=0.0, saturation=np.inf):
     """Positions, fluxes and sizes of the objects of a segmented image.
 
@@ -2516,27 +2838,7 @@ def measure(image, var, labels, level, filt, *, gain=0.0, saturation=np.inf):
     n = len(level)
     moments = _moments(labels, filt, n)
     box, touches = _boxes(labels, n)
-    out, flags = _measure(
-        image, var, labels, level, moments, box, touches, float(gain),
-        float(saturation),
+    return _measure_from_moments(
+        image, var, labels, level, moments, box, touches,
+        gain=gain, saturation=saturation,
     )
-    y, x, yy, xx, xy, win, win_err, auto, auto_err, radius, fwhm = out.T
-    return {
-        "NUMBER": np.arange(1, n + 1, dtype=np.int32),
-        "X_IMAGE": moments[:, 2] + 1,
-        "Y_IMAGE": moments[:, 1] + 1,
-        "XWIN_IMAGE": x + 1,
-        "YWIN_IMAGE": y + 1,
-        "X2WIN_IMAGE": xx,
-        "Y2WIN_IMAGE": yy,
-        "XYWIN_IMAGE": xy,
-        "FLUX_WIN": win,
-        "FLUXERR_WIN": win_err,
-        "SNR_WIN": win / np.where(win_err > 0, win_err, np.inf),
-        "FLUX_AUTO": auto,
-        "FLUXERR_AUTO": auto_err,
-        "FLUX_RADIUS": radius,
-        "FWHM_IMAGE": fwhm,
-        "FLAGS": flags[:, 0],
-        "FLAGS_WIN": flags[:, 1],
-    }

@@ -114,6 +114,75 @@ def magnitudes(flux, error, zero_point):
     )
 
 
+@njit(cache=True, parallel=True)
+def _stamps_kernel_weight(image, weight, labels, x, y, size, masked):
+    ny, nx = image.shape
+    n = len(x)
+    out = np.empty((n, size, size), np.float32)
+    half = size // 2
+    f0 = np.float32(0.0)
+    for k in prange(n):
+        own = k + 1
+        x0 = int(x[k] - 1.0 + 0.49999) - half
+        y0 = int(y[k] - 1.0 + 0.49999) - half
+        for sy in range(size):
+            iy = y0 + sy
+            if 0 <= iy < ny:
+                for sx in range(size):
+                    ix = x0 + sx
+                    if 0 <= ix < nx:
+                        lab = labels[iy, ix]
+                        if (lab == 0 or lab == own) and weight[iy, ix] > f0:
+                            iv = image[iy, ix]
+                            if np.isfinite(iv):
+                                out[k, sy, sx] = np.float32(iv)
+                            else:
+                                out[k, sy, sx] = masked
+                        else:
+                            out[k, sy, sx] = masked
+                    else:
+                        out[k, sy, sx] = masked
+            else:
+                for sx in range(size):
+                    out[k, sy, sx] = masked
+    return out
+
+
+@njit(cache=True, parallel=True)
+def _sub_into_second_f32(src, dst):
+    """Compute ``dst = src - dst`` in place (float32)."""
+    ny, nx = src.shape
+    for y in prange(ny):
+        for x in range(nx):
+            dst[y, x] = src[y, x] - dst[y, x]
+
+
+@njit(cache=True, parallel=True)
+def _build_var_f32(image_sub, weight, scale_f32):
+    """Variance map: ``scale / weight`` where ``weight > 0`` and ``image_sub`` is finite, else ``inf``."""
+    ny, nx = image_sub.shape
+    var = np.empty((ny, nx), np.float32)
+    f0 = np.float32(0.0)
+    f_inf = np.float32(np.inf)
+    for y in prange(ny):
+        for x in range(nx):
+            w = weight[y, x]
+            if w > f0 and np.isfinite(image_sub[y, x]):
+                var[y, x] = scale_f32 / w
+            else:
+                var[y, x] = f_inf
+    return var
+
+
+@njit(cache=True, parallel=True)
+def _clamp_floor_inplace(arr, floor_val):
+    ny, nx = arr.shape
+    for y in prange(ny):
+        for x in range(nx):
+            if arr[y, x] < floor_val:
+                arr[y, x] = floor_val
+
+
 def _detect_image(
     image, weight, header, kernel, *, nsigma, minarea, mesh, mesh_filter,
     filtered=None, filtered_nsigma=None, flags=None, stamp=0, zero_point=30.0,
@@ -157,27 +226,34 @@ def _detect_image(
         Footprints (``NUMBER``, 0 for sky, -1 for one without a row), sky
         level and noise per pixel.
     """
-    image = image.astype(np.float32, copy=False)
-    weight = weight.astype(np.float32, copy=False)
-    level, noise, scale = detection.sky(image, weight, mesh, mesh_filter)
-    image = image - level
-    good = (weight > 0) & np.isfinite(image)
-    var = np.where(good, np.float32(scale) / np.where(good, weight, 1), np.inf)
-    filt, filt_noise = detection.smooth(image, var, kernel)
+    image_in = image.astype(np.float32, copy=False)
+    weight_in = weight.astype(np.float32, copy=False)
+    shape = image_in.shape
+
+    # Sky meshes first so full-tile level/noise maps are only materialized when live.
+    lvl_raw, noi_raw, typ_raw = detection._meshes(
+        image_in, weight_in, mesh, need_scale=True
+    )
+    ratio = noi_raw ** 2 * typ_raw
+    ratio = ratio[np.isfinite(ratio) & (ratio > 0)]
+    scale = float(np.median(ratio)) if ratio.size else 1.0
+    lvl_mesh = detection._prepare_mesh(lvl_raw, mesh_filter)
+    noi_mesh = detection._prepare_mesh(noi_raw, mesh_filter)
+
+    # Evaluate level to get its exact median, then reuse its buffer for image_sub.
+    level_buf = detection._eval_smooth_mesh(lvl_mesh, mesh, shape)
+    med_level = detection._exact_median_f32(level_buf)
+    _sub_into_second_f32(image_in, level_buf)
+    image_sub = level_buf
+    del level_buf
+
+    var = _build_var_f32(image_sub, weight_in, np.float32(scale))
+    filt, filt_noise = detection.smooth(image_sub, var, kernel)
+    # Free image_sub and var during detection/choice; they are cheap to rebuild
+    # after choice and releasing them halves peak RSS on large tiles.
+    del image_sub, var
+
     labels, _, under = detection.detect(filt, filt_noise, nsigma, minarea=minarea)
-    status = None
-    if filtered is not None:
-        filtered = filtered.astype(np.float32, copy=False)
-        level_f, noise_f, _ = detection._sky(
-            filtered, weight, mesh, mesh_filter, need_scale=False
-        )
-        filtered = filtered - level_f
-        # The filter follows the PSF, so the noise it leaves changes over the
-        # tile: measured in each mesh, with the weight's steps inside it.
-        with np.errstate(divide="ignore", invalid="ignore"):  # no data
-            noise_f = noise_f / noise * np.sqrt(var)
-        found, _, _ = detection.detect(filtered, noise_f, filtered_nsigma, minarea=minarea)
-        labels, under, status = choice.choose(labels, under, found > 0, filtered)
     faint_xy = None
     if faint_nsigma is not None:
         lab_faint, _, _ = detection.detect(
@@ -186,15 +262,50 @@ def _detect_image(
         n_faint = int(lab_faint.max())
         if n_faint > 0:
             faint_xy = _label_centroids(lab_faint, n_faint)
+        del lab_faint
     del filt_noise
+
+    status = None
+    if filtered is not None:
+        filtered_in = filtered.astype(np.float32, copy=False)
+        lvl_f_raw, noi_f_raw, _ = detection._meshes(
+            filtered_in, weight_in, mesh, need_scale=False
+        )
+        lvl_f_mesh = detection._prepare_mesh(lvl_f_raw, mesh_filter)
+        noi_f_mesh = detection._prepare_mesh(noi_f_raw, mesh_filter)
+        filtered_sub = detection._eval_sub_smooth_mesh(filtered_in, lvl_f_mesh, mesh)
+        # The filter follows the PSF, so the noise it leaves changes over the
+        # tile: measured in each mesh, with the weight's steps inside it.
+        noise_f = detection._eval_noise_f_from_meshes(
+            noi_f_mesh, noi_mesh, mesh, image_in, weight_in, scale
+        )
+        found, _, _ = detection.detect(
+            filtered_sub, noise_f, filtered_nsigma, minarea=minarea
+        )
+        del noise_f
+        # Reuse `found` as the 8-CCL island buffer and relabel `labels` in place.
+        labels, under, status = choice._choose_impl(
+            labels, under, found, filtered_sub, inplace=True, islands_buf=found
+        )
+        del found, filtered_sub
+
+    noise = detection._eval_smooth_mesh(noi_mesh, mesh, shape)
+    med_noise = detection._exact_median_f32(noise)
     # A new object's disc may hold no light above the sky: equal weights then.
-    light = np.maximum(filt, 1e-6 * np.median(noise))
-    cat = detection.measure(
-        image, var, labels, under, light,
+    _clamp_floor_inplace(filt, np.float32(1e-6 * med_noise))
+    n = len(under)
+    moments = detection._moments(labels, filt, n)
+    box, touches = detection._boxes(labels, n)
+    del filt
+
+    image_sub = detection._eval_sub_smooth_mesh(image_in, lvl_mesh, mesh)
+    var = _build_var_f32(image_sub, weight_in, np.float32(scale))
+    cat = detection._measure_from_moments(
+        image_sub, var, labels, under, moments, box, touches,
         gain=float(header.get("GAIN", 0)),
-        saturation=float(header.get("SATURATE", np.inf)) - np.median(level),
+        saturation=float(header.get("SATURATE", np.inf)) - med_level,
     )
-    n = len(cat["NUMBER"])
+    del var
     if status is not None:
         cat["PSF_DET"] = status
     cat["MAG_AUTO"], cat["MAGERR_AUTO"] = magnitudes(
@@ -214,9 +325,14 @@ def _detect_image(
     if flags is not None:
         cat["IMAFLAGS_ISO"] = flags_under(labels, flags.astype(np.int32), n)
     if stamp:
-        cat["VIGNET"] = stamps(
-            image, var, labels, cat["X_IMAGE"], cat["Y_IMAGE"], stamp
+        cat["VIGNET"] = _stamps_kernel_weight(
+            image_sub, weight_in, labels,
+            np.asarray(cat["X_IMAGE"], np.float64),
+            np.asarray(cat["Y_IMAGE"], np.float64),
+            int(stamp), np.float32(MASKED),
         )
+    del image_sub
+    level = detection._eval_smooth_mesh(lvl_mesh, mesh, shape)
     return cat, labels, level, noise, faint_xy
 
 
