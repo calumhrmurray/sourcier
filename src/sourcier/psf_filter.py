@@ -247,6 +247,18 @@ def _cell_spans(centres, n):
     return spans
 
 
+def _extract_padded_cell(src, r0, r1, c0, c1, h, fy, fx):
+    """Copy ``src[r0-h:r1+h, c0-h:c1+h]`` into a zero-padded ``(fy, fx)`` float32 buffer."""
+    ny, nx = src.shape
+    buf = np.zeros((fy, fx), dtype=np.float32)
+    sy0, sy1 = max(r0 - h, 0), min(r1 + h, ny)
+    sx0, sx1 = max(c0 - h, 0), min(c1 + h, nx)
+    dy0 = sy0 - (r0 - h)
+    dx0 = sx0 - (c0 - h)
+    buf[dy0:dy0 + (sy1 - sy0), dx0:dx0 + (sx1 - sx0)] = src[sy0:sy1, sx0:sx1]
+    return buf
+
+
 @njit(cache=True, nogil=True)
 def _extract_masked_padded_cell(img, weight, buf, r0, r1, c0, c1, h):
     """Fill ``buf`` with zero-padded masked ``img[r0-h:r1+h, c0-h:c1+h]``."""
