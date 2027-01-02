@@ -1,12 +1,14 @@
 """Image-level detection and FITS_LDAC catalogue assembly."""
 
+import math
+
 import numpy as np
 from astropy.io import fits
 from astropy.wcs import WCS
-from numba import njit
 
 from . import choice
 from . import core as detection
+from ._runtime import njit
 
 # VIGNET where a pixel has no data or belongs to another object.
 MASKED = -1e30
@@ -36,14 +38,17 @@ def cut(array, x, y, size, fill):
     the array."""
     ny, nx = array.shape
     out = np.full((len(x), size, size), fill, array.dtype)
+    half = size // 2
     for k in range(len(x)):
-        x0 = int(x[k] - 1 + 0.49999) - size // 2
-        y0 = int(y[k] - 1 + 0.49999) - size // 2
-        rows = slice(max(y0, 0), min(y0 + size, ny))
-        cols = slice(max(x0, 0), min(x0 + size, nx))
-        out[k, rows.start - y0:rows.stop - y0, cols.start - x0:cols.stop - x0] = (
-            array[rows, cols]
-        )
+        xk, yk = float(x[k]), float(y[k])
+        if not (math.isfinite(xk) and math.isfinite(yk)):
+            continue
+        x0 = math.floor(xk - 1.0 + 0.49999) - half
+        y0 = math.floor(yk - 1.0 + 0.49999) - half
+        r0, r1 = max(y0, 0), min(y0 + size, ny)
+        c0, c1 = max(x0, 0), min(x0 + size, nx)
+        if r0 < r1 and c0 < c1:
+            out[k, r0 - y0:r1 - y0, c0 - x0:c1 - x0] = array[r0:r1, c0:c1]
     return out
 
 
@@ -109,6 +114,8 @@ def _detect_image(
         Footprints (``NUMBER``, 0 for sky, -1 for one without a row), sky
         level and noise per pixel.
     """
+    if filtered is not None and filtered_nsigma is None:
+        raise ValueError("filtered_nsigma must be provided when filtered is given")
     image = image.astype(np.float32, copy=False)
     weight = weight.astype(np.float32, copy=False)
     level, noise, scale = detection.sky(image, weight, mesh, mesh_filter)
@@ -125,7 +132,11 @@ def _detect_image(
         # The filter follows the PSF, so the noise it leaves changes over the
         # tile: measured in each mesh, with the weight's steps inside it.
         with np.errstate(divide="ignore", invalid="ignore"):  # no data
-            noise_f = noise_f / noise * np.sqrt(var)
+            noise_f = np.where(
+                noise > 0,
+                noise_f / np.where(noise > 0, noise, 1.0) * np.sqrt(var),
+                np.inf,
+            )
         found, _, _ = detection.detect(filtered, noise_f, filtered_nsigma, minarea=minarea)
         labels, under, status = choice.choose(labels, under, found > 0, filtered)
     faint_xy = None
@@ -138,7 +149,9 @@ def _detect_image(
             faint_xy = _label_centroids(lab_faint, n_faint)
     del filt_noise
     # A new object's disc may hold no light above the sky: equal weights then.
-    light = np.maximum(filt, 1e-6 * np.median(noise))
+    pos_noise = noise[noise > 0]
+    floor = 1e-6 * float(np.median(pos_noise)) if pos_noise.size else 1e-6
+    light = np.maximum(filt, np.float32(floor))
     cat = detection.measure(
         image, var, labels, under, light,
         gain=float(header.get("GAIN", 0)),
