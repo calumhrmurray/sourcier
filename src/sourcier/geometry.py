@@ -51,27 +51,35 @@ def ccd_candidate_mask(
     ra0, dec0 = np.radians(c_ra[-1]), np.radians(c_dec[-1])
     sin_d0, cos_d0 = np.sin(dec0), np.cos(dec0)
 
-    def _sep(ra_a, dec_a):
-        return np.arccos(np.clip(
-            sin_d0 * np.sin(dec_a)
-            + cos_d0 * np.cos(dec_a) * np.cos(ra_a - ra0),
-            -1.0,
-            1.0,
-        ))
+    def _sin2_half_sep(ra_a, dec_a):
+        s_d = np.sin(0.5 * (dec_a - dec0))
+        s_r = np.sin(0.5 * (ra_a - ra0))
+        return s_d * s_d + cos_d0 * np.cos(dec_a) * s_r * s_r
 
     radius = max(
-        _sep(np.radians(c_ra[idx]), np.radians(c_dec[idx]))
+        2.0 * np.arcsin(np.sqrt(np.clip(
+            _sin2_half_sep(np.radians(c_ra[idx]), np.radians(c_dec[idx])),
+            0.0,
+            1.0,
+        )))
         for idx in range(4)
     )
-    cos_thresh = np.cos(radius * (1.0 + margin_frac))
+    thresh = radius * (1.0 + margin_frac)
+    if thresh >= np.pi:
+        return np.ones(np.shape(ra), dtype=bool)
+    sin2_thresh = np.sin(0.5 * thresh) ** 2
 
     if _trig is not None:
         ra_r, sin_dec, cos_dec = _trig
-        cos_sep = sin_d0 * sin_dec + cos_d0 * cos_dec * np.cos(ra_r - ra0)
-        return cos_sep > cos_thresh
+        s_r = np.sin(0.5 * (ra_r - ra0))
+        sin2_sep = (
+            0.25 * ((sin_dec - sin_d0) ** 2 + (cos_dec - cos_d0) ** 2)
+            + cos_d0 * cos_dec * (s_r * s_r)
+        )
+        return sin2_sep < sin2_thresh
 
     ra_r, dec_r = np.radians(ra), np.radians(dec)
-    return _sep(ra_r, dec_r) < radius * (1.0 + margin_frac)
+    return _sin2_half_sep(ra_r, dec_r) < sin2_thresh
 
 
 def active_ccd_bounds(shape_xy, ccd_size):

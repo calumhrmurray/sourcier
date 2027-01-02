@@ -139,6 +139,8 @@ def coadd_psf_grid(
     """
     if eval_psf is None:
         eval_psf = _default_eval_psf
+    if size <= 0 or size % 2 == 0:
+        raise ValueError(f"size must be a positive odd integer, got {size}")
     ny, nx = tile_shape
     gx = (np.arange(n_grid) + 0.5) * nx / n_grid
     gy = (np.arange(n_grid) + 0.5) * ny / n_grid
@@ -146,6 +148,7 @@ def coadd_psf_grid(
     ra, dec = tile_wcs.all_pix2world(X, Y, 0)
     jt_all = jacobians_batch(tile_wcs, X, Y)
     acc = np.zeros((len(X), size, size))
+    n_sum = np.zeros(len(X), dtype=int)
     nexp = {}
     n_ccd_models = 0
     for c in ccds:
@@ -154,7 +157,10 @@ def coadd_psf_grid(
         near = np.flatnonzero(ccd_candidate_mask(c["wcs"], ra, dec, [0, cnx, 0, cny]))
         if len(near) == 0:
             continue
-        cx, cy = c["wcs"].all_world2pix(ra[near], dec[near], 0, quiet=True)
+        try:
+            cx, cy = c["wcs"].all_world2pix(ra[near], dec[near], 0, quiet=True)
+        except InvalidCoordinateError:
+            continue
         inside = (cx > 0) & (cx < cnx - 1) & (cy > 0) & (cy < cny - 1)
         if not inside.any():
             continue
@@ -173,12 +179,11 @@ def coadd_psf_grid(
         jc_all = jacobians_batch(c["wcs"], cx, cy)
         for k, i in enumerate(idx):
             acc[i] += to_tile_grid(stamps[k], jc_all[k], jt_all[i], size)
+            n_sum[i] += 1
             nexp.setdefault(i, set()).add(c["exp"])
     n = np.array([len(nexp.get(i, ())) for i in range(len(X))])
-    # each exposure covers a point at most once (CCDs do not overlap), so the
-    # count of covering CCDs is the count of exposures
     with np.errstate(invalid="ignore"):
-        psf = acc / np.where(n > 0, n, np.nan)[:, None, None]
+        psf = acc / np.where(n_sum > 0, n_sum, np.nan)[:, None, None]
     return dict(
         x=X,
         y=Y,
@@ -272,8 +277,17 @@ def psf_filtered(img, weight, grid, size=15):
     ny, nx = img.shape
     xs, ys = np.unique(grid["x"]), np.unique(grid["y"])
     psf = np.asarray(grid["psf"], dtype=np.float32).copy()
-    ok = grid["n_exp"] > 0
-    psf[~ok] = np.nanmean(psf[ok], axis=0)
+    if size <= 0 or size % 2 == 0:
+        raise ValueError(f"size must be a positive odd integer, got {size}")
+    if size > psf.shape[1] or size > psf.shape[2]:
+        raise ValueError(
+            f"size ({size}) exceeds grid PSF stamp shape {psf.shape[1:]}"
+        )
+    ok = np.asarray(grid["n_exp"]) > 0
+    if not ok.any():
+        raise ValueError("no accepted PSF covers the grid")
+    if not ok.all():
+        psf[~ok] = np.nanmean(psf[ok], axis=0)
     c, h = psf.shape[1] // 2, size // 2
     ker = psf[:, c - h:c + h + 1, c - h:c + h + 1]
     ker = ker / ker.sum(axis=(1, 2), keepdims=True)
@@ -559,9 +573,9 @@ def coadd_r_psfs(
         Target ceiling on PSF groups so pooled Tractor PSFs stay in one XLA
         bucket, default ``480``.
     wing : bool, optional
-        Extend each exposure PSF with ``with_wing`` and record per-group
+        Extend each exposure PSF with ``wing_fn`` and record per-group
         ``wing_scale = 1 / f_in`` normalizing the ``size x size`` core to the
-        full ``WING_SIZE x WING_SIZE`` winged PSF, default ``True``.
+        full winged PSF, default ``True``.
 
     Returns
     -------
@@ -573,6 +587,8 @@ def coadd_r_psfs(
         Returns ``None`` if ``ccds`` or ``x_pix`` is empty or no model covers
         any object.
     """
+    if size <= 0 or size % 2 == 0:
+        raise ValueError(f"size must be a positive odd integer, got {size}")
     if eval_psf is None:
         eval_psf = _default_eval_psf
     if wing and wing_fn is None:
@@ -634,8 +650,6 @@ def coadd_r_psfs(
             cov[hit, ei] = True
             ccd_of[hit, ei] = ci
 
-    if eval_psf is None:
-        eval_psf = _default_eval_psf
     ny, nx = tile_shape
     packed_cov = np.packbits(cov, axis=1)
 
