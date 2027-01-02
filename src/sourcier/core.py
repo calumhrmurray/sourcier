@@ -2008,49 +2008,83 @@ def _box(cy, cx, ry, rx, shape):
 def _kron(image, level, var, labels, own, cy, cx, cyy, cxx, cxy, gain):
     """Kron flux, its variance, and the ``FLAGS`` it raises."""
     # Half-sizes of the ellipse of unit radius.
-    ry = 1 / np.sqrt(cyy - cxy * cxy / (4 * cxx))
-    rx = 1 / np.sqrt(cxx - cxy * cxy / (4 * cyy))
+    ry = 1.0 / np.sqrt(cyy - cxy * cxy / (4.0 * cxx))
+    rx = 1.0 / np.sqrt(cxx - cxy * cxy / (4.0 * cyy))
     flags = 0
+    ny, nx = image.shape
+    reach2 = REACH * REACH
     y0, y1, x0, x1, cut = _box(cy, cx, REACH * ry, REACH * rx, image.shape)
     if cut:
         flags |= APERTURE
-    first = total = 0.0
-    lost = area = 0
+    first = 0.0
+    total = 0.0
+    lost = 0
+    area = 0
     for y in range(y0, y1):
+        dy = y - cy
+        cyy_dy2 = cyy * dy * dy
+        cxy_dy = cxy * dy
         for x in range(x0, x1):
-            dy, dx = y - cy, x - cx
-            r2 = cyy * dy * dy + cxx * dx * dx + cxy * dx * dy
-            if r2 > REACH ** 2:
+            dx = x - cx
+            r2 = cyy_dy2 + dx * (cxx * dx + cxy_dy)
+            if r2 > reach2:
                 continue
             area += 1
             lab = labels[y, x]
             if (lab == 0 or lab == own) and var[y, x] < np.inf:
-                first += np.sqrt(r2) * (image[y, x] - level)
-                total += image[y, x] - level
+                val = image[y, x] - level
+                first += np.sqrt(r2) * val
+                total += val
             else:
                 lost += 1
     if 10 * lost > area:
         flags |= CROWDED
     radius = KRON_MIN
-    if first > 0 and total > 0:
-        radius = max(KRON_FACTOR * first / total, KRON_MIN)
+    if first > 0.0 and total > 0.0:
+        r_est = KRON_FACTOR * first / total
+        if r_est > KRON_MIN:
+            radius = r_est
+    rad2 = radius * radius
     y0, y1, x0, x1, cut = _box(cy, cx, radius * ry, radius * rx, image.shape)
     if cut:
         flags |= APERTURE
-    flux = noise = 0.0
-    lost = area = 0
+    flux = 0.0
+    noise = 0.0
+    lost = 0
+    area = 0
+    inv_gain = 1.0 / gain if gain > 0.0 else 0.0
+    two_cy = 2.0 * cy + 0.5
+    two_cx = 2.0 * cx + 0.5
     for y in range(y0, y1):
+        dy = y - cy
+        cyy_dy2 = cyy * dy * dy
+        cxy_dy = cxy * dy
+        oy = int(np.floor(two_cy - y))
         for x in range(x0, x1):
-            dy, dx = y - cy, x - cx
-            if cyy * dy * dy + cxx * dx * dx + cxy * dx * dy > radius ** 2:
+            dx = x - cx
+            if cyy_dy2 + dx * (cxx * dx + cxy_dy) > rad2:
                 continue
-            value, v, good = _light(image, level, var, labels, own, y, x, cy, cx)
             area += 1
-            lost += not good
-            flux += value
-            noise += v
-            if gain > 0 and value > 0:
-                noise += value / gain
+            lab = labels[y, x]
+            v = var[y, x]
+            if (lab == 0 or lab == own) and v < np.inf:
+                value = image[y, x] - level
+                flux += value
+                noise += v
+                if inv_gain > 0.0 and value > 0.0:
+                    noise += value * inv_gain
+            else:
+                lost += 1
+                ox = int(np.floor(two_cx - x))
+                if 0 <= oy < ny and 0 <= ox < nx:
+                    olab = labels[oy, ox]
+                    ov = var[oy, ox]
+                    if (olab == 0 or olab == own) and ov < np.inf:
+                        value = image[oy, ox] - level
+                        flux += value
+                        noise += ov
+                        if inv_gain > 0.0 and value > 0.0:
+                            noise += value * inv_gain
     if 10 * lost > area:
         flags |= CROWDED
     return flux, noise, flags
@@ -2059,31 +2093,117 @@ def _kron(image, level, var, labels, own, cy, cx, cyy, cxx, cxy, gain):
 @njit(cache=True)
 def _half_light(image, level, var, labels, own, cy, cx, flux, limit):
     """Radius of the circle that holds half of ``flux``, out to ``limit``."""
-    step = limit / GROWTH_STEPS
-    growth = np.zeros(GROWTH_STEPS)
-    y0, y1, x0, x1, _ = _box(cy, cx, limit + 1, limit + 1, image.shape)
-    for y in range(y0, y1):
-        for x in range(x0, x1):
-            dy, dx = y - cy, x - cx
-            if np.hypot(dy, dx) > limit + 0.75:
-                continue
-            value, _, _ = _light(image, level, var, labels, own, y, x, cy, cx)
-            value /= GROWTH_FINE ** 2
-            for i in range(GROWTH_FINE):
-                fy = dy + (i + 0.5) / GROWTH_FINE - 0.5
-                for j in range(GROWTH_FINE):
-                    fx = dx + (j + 0.5) / GROWTH_FINE - 0.5
-                    ring = int(np.sqrt(fy * fy + fx * fx) / step)
-                    if ring < GROWTH_STEPS:
-                        growth[ring] += value
-    if flux <= 0:
+    if flux <= 0.0:
         return 0.0
+    ny, nx = image.shape
+    step = limit / GROWTH_STEPS
+    inv_step = 1.0 / step
+    growth = np.zeros(GROWTH_STEPS)
+    rmax = limit + 0.75
+    rmax2 = rmax * rmax
+    lim_s2 = float(GROWTH_STEPS * GROWTH_STEPS)
+    sub_scale = 1.0 / (GROWTH_FINE * GROWTH_FINE)
+    two_cy = 2.0 * cy + 0.5
+    two_cx = 2.0 * cx + 0.5
+    y0, y1, x0, x1, _ = _box(cy, cx, limit + 1.0, limit + 1.0, image.shape)
+    for y in range(y0, y1):
+        dy = y - cy
+        dy2 = dy * dy
+        rem = rmax2 - dy2
+        if rem < 0.0:
+            continue
+        dx_max = np.sqrt(rem)
+        xl = int(np.ceil(cx - dx_max))
+        if xl < x0:
+            xl = x0
+        xh = int(np.floor(cx + dx_max)) + 1
+        if xh > x1:
+            xh = x1
+        while xl > x0 and dy2 + (xl - 1 - cx) * (xl - 1 - cx) <= rmax2:
+            xl -= 1
+        while xl < xh and dy2 + (xl - cx) * (xl - cx) > rmax2:
+            xl += 1
+        while xh < x1 and dy2 + (xh - cx) * (xh - cx) <= rmax2:
+            xh += 1
+        while xh > xl and dy2 + (xh - 1 - cx) * (xh - 1 - cx) > rmax2:
+            xh -= 1
+        if xl >= xh:
+            continue
+        oy = int(np.floor(two_cy - y))
+        fy0 = (dy - 0.4) * inv_step
+        fy1 = (dy - 0.2) * inv_step
+        fy2 = dy * inv_step
+        fy3 = (dy + 0.2) * inv_step
+        fy4 = (dy + 0.4) * inv_step
+        fy02 = fy0 * fy0
+        fy12 = fy1 * fy1
+        fy22 = fy2 * fy2
+        fy32 = fy3 * fy3
+        fy42 = fy4 * fy4
+        for x in range(xl, xh):
+            dx = x - cx
+            lab = labels[y, x]
+            if (lab == 0 or lab == own) and var[y, x] < np.inf:
+                value = image[y, x] - level
+            else:
+                ox = int(np.floor(two_cx - x))
+                if 0 <= oy < ny and 0 <= ox < nx:
+                    olab = labels[oy, ox]
+                    if (olab == 0 or olab == own) and var[oy, ox] < np.inf:
+                        value = image[oy, ox] - level
+                    else:
+                        continue
+                else:
+                    continue
+            if value == 0.0:
+                continue
+            r = np.sqrt(dy2 + dx * dx)
+            r_lo = (r - 0.566) * inv_step
+            if r_lo >= GROWTH_STEPS:
+                continue
+            r_hi = (r + 0.566) * inv_step
+            if r_lo >= 0.0:
+                i_lo = int(r_lo - 1e-9)
+                i_hi = int(r_hi + 1e-9)
+                if i_lo == i_hi:
+                    if i_lo < GROWTH_STEPS:
+                        growth[i_lo] += value
+                    continue
+            sub_val = value * sub_scale
+            fx0 = (dx - 0.4) * inv_step
+            fx1 = (dx - 0.2) * inv_step
+            fx2 = dx * inv_step
+            fx3 = (dx + 0.2) * inv_step
+            fx4 = (dx + 0.4) * inv_step
+            fx02 = fx0 * fx0
+            fx12 = fx1 * fx1
+            fx22 = fx2 * fx2
+            fx32 = fx3 * fx3
+            fx42 = fx4 * fx4
+            for fy_s2 in (fy02, fy12, fy22, fy32, fy42):
+                s0 = fy_s2 + fx02
+                if s0 < lim_s2:
+                    growth[int(np.sqrt(s0))] += sub_val
+                s1 = fy_s2 + fx12
+                if s1 < lim_s2:
+                    growth[int(np.sqrt(s1))] += sub_val
+                s2 = fy_s2 + fx22
+                if s2 < lim_s2:
+                    growth[int(np.sqrt(s2))] += sub_val
+                s3 = fy_s2 + fx32
+                if s3 < lim_s2:
+                    growth[int(np.sqrt(s3))] += sub_val
+                s4 = fy_s2 + fx42
+                if s4 < lim_s2:
+                    growth[int(np.sqrt(s4))] += sub_val
     inside = 0.0
+    half_flux = 0.5 * flux
     for i in range(GROWTH_STEPS):
-        if inside + growth[i] >= 0.5 * flux:
-            part = (0.5 * flux - inside) / growth[i] if growth[i] != 0 else 0.0
+        g = growth[i]
+        if inside + g >= half_flux:
+            part = (half_flux - inside) / g if g != 0.0 else 0.0
             return step * (i + part)
-        inside += growth[i]
+        inside += g
     return limit
 
 
@@ -2091,40 +2211,105 @@ def _half_light(image, level, var, labels, own, cy, cx, flux, limit):
 def _windowed(image, level, var, labels, own, cy, cx, sigma, gain):
     """Centre, second moments, flux and its error under a Gaussian window of
     width ``sigma`` that is moved to the light's centre."""
-    reach = 4 * sigma
+    ny, nx = image.shape
+    reach = 4.0 * sigma
+    reach2 = reach * reach
+    c = -0.5 / (sigma * sigma)
+    ratio = np.exp(2.0 * c)
+    inv_gain = 1.0 / gain if gain > 0.0 else 0.0
     y, x = cy, cx
     cut = False
+    flux = noise = sy = sx = yy = xx = xy = 0.0
     for _ in range(16):
         y0, y1, x0, x1, off = _box(y, x, reach, reach, image.shape)
         cut |= off
-        flux = noise = sy = sx = yy = xx = xy = 0.0
+        flux = 0.0
+        noise = 0.0
+        sy = 0.0
+        sx = 0.0
+        yy = 0.0
+        xx = 0.0
+        xy = 0.0
+        two_y = 2.0 * y + 0.5
+        two_x = 2.0 * x + 0.5
         for i in range(y0, y1):
-            for j in range(x0, x1):
-                dy, dx = i - y, j - x
-                r2 = dy * dy + dx * dx
-                if r2 > reach * reach:
-                    continue
-                w = np.exp(-0.5 * r2 / sigma ** 2)
-                value, v, _ = _light(image, level, var, labels, own, i, j, y, x)
-                if gain > 0 and value > 0:
-                    v += value / gain
+            dy = i - y
+            dy2 = dy * dy
+            rem = reach2 - dy2
+            if rem < 0.0:
+                continue
+            dx_max = np.sqrt(rem)
+            jl = int(np.ceil(x - dx_max))
+            if jl < x0:
+                jl = x0
+            jh = int(np.floor(x + dx_max)) + 1
+            if jh > x1:
+                jh = x1
+            while jl > x0 and dy2 + (jl - 1 - x) * (jl - 1 - x) <= reach2:
+                jl -= 1
+            while jl < jh and dy2 + (jl - x) * (jl - x) > reach2:
+                jl += 1
+            while jh < x1 and dy2 + (jh - x) * (jh - x) <= reach2:
+                jh += 1
+            while jh > jl and dy2 + (jh - 1 - x) * (jh - 1 - x) > reach2:
+                jh -= 1
+            if jl >= jh:
+                continue
+            dx0 = jl - x
+            w = np.exp(c * (dy2 + dx0 * dx0))
+            mult = np.exp(c * (2.0 * dx0 + 1.0))
+            oy = int(np.floor(two_y - i))
+            for j in range(jl, jh):
+                dx = j - x
+                lab = labels[i, j]
+                v = var[i, j]
+                if (lab == 0 or lab == own) and v < np.inf:
+                    value = image[i, j] - level
+                else:
+                    ox = int(np.floor(two_x - j))
+                    if 0 <= oy < ny and 0 <= ox < nx:
+                        olab = labels[oy, ox]
+                        ov = var[oy, ox]
+                        if (olab == 0 or olab == own) and ov < np.inf:
+                            value = image[oy, ox] - level
+                            v = ov
+                        else:
+                            w *= mult
+                            mult *= ratio
+                            continue
+                    else:
+                        w *= mult
+                        mult *= ratio
+                        continue
+                if inv_gain > 0.0 and value > 0.0:
+                    v += value * inv_gain
                 noise += w * w * v
-                value *= w
-                flux += value
-                sy += value * dy
-                sx += value * dx
-                yy += value * dy * dy
-                xx += value * dx * dx
-                xy += value * dx * dy
-        if flux <= 0:
+                wv = value * w
+                flux += wv
+                wv_dy = wv * dy
+                wv_dx = wv * dx
+                sy += wv_dy
+                sx += wv_dx
+                yy += wv_dy * dy
+                xx += wv_dx * dx
+                xy += wv_dx * dy
+                w *= mult
+                mult *= ratio
+        if flux <= 0.0:
             break
-        sy, sx = sy / flux, sx / flux
+        inv_f = 1.0 / flux
+        sy *= inv_f
+        sx *= inv_f
         # Twice the offset: the window pulls a Gaussian of its size half back.
-        y, x = y + 2 * sy, x + 2 * sx
+        y += 2.0 * sy
+        x += 2.0 * sx
         if sy * sy + sx * sx < 1e-8:
             break
-    if flux > 0:
-        yy, xx, xy = yy / flux - sy * sy, xx / flux - sx * sx, xy / flux - sx * sy
+    if flux > 0.0:
+        inv_f = 1.0 / flux
+        yy = yy * inv_f - sy * sy
+        xx = xx * inv_f - sx * sx
+        xy = xy * inv_f - sx * sy
     return y, x, yy, xx, xy, flux, np.sqrt(noise), cut
 
 
@@ -2151,29 +2336,89 @@ def _fwhm(image, level, var, labels, own, box, cy, cx, bottom, top, widest):
     return fwhm - 1 / (4 * fwhm)
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True)
+def _boxes_par(labels, n, n_threads):
+    """Parallel first/last row and column and neighbour-contact scan."""
+    ny, nx = labels.shape
+    if n == 0:
+        return np.empty((0, 4), np.int64), np.zeros(0, np.bool_)
+    P = min(n_threads, max(ny // 64, 1)) if (ny * nx >= 262144 and n_threads > 1) else 1
+    box_t = np.empty((P, n, 4), np.int64)
+    touches_t = np.zeros((P, n), np.bool_)
+    for t in prange(P):
+        for k in range(n):
+            box_t[t, k, 0] = ny
+            box_t[t, k, 1] = -1
+            box_t[t, k, 2] = nx
+            box_t[t, k, 3] = -1
+        y0 = (ny * t) // P
+        y1 = (ny * (t + 1)) // P
+        for y in range(y0, y1):
+            has_next_y = y + 1 < ny
+            for x in range(nx):
+                k = labels[y, x] - 1
+                if k < 0:
+                    continue
+                if y < box_t[t, k, 0]:
+                    box_t[t, k, 0] = y
+                if y > box_t[t, k, 1]:
+                    box_t[t, k, 1] = y
+                if x < box_t[t, k, 2]:
+                    box_t[t, k, 2] = x
+                if x > box_t[t, k, 3]:
+                    box_t[t, k, 3] = x
+                if x + 1 < nx:
+                    other = labels[y, x + 1] - 1
+                    if other >= 0 and other != k:
+                        touches_t[t, k] = True
+                        touches_t[t, other] = True
+                if has_next_y:
+                    if x > 0:
+                        other = labels[y + 1, x - 1] - 1
+                        if other >= 0 and other != k:
+                            touches_t[t, k] = True
+                            touches_t[t, other] = True
+                    other = labels[y + 1, x] - 1
+                    if other >= 0 and other != k:
+                        touches_t[t, k] = True
+                        touches_t[t, other] = True
+                    if x + 1 < nx:
+                        other = labels[y + 1, x + 1] - 1
+                        if other >= 0 and other != k:
+                            touches_t[t, k] = True
+                            touches_t[t, other] = True
+    box = np.empty((n, 4), np.int64)
+    touches = np.zeros(n, np.bool_)
+    for k in prange(n):
+        b0 = ny
+        b1 = -1
+        b2 = nx
+        b3 = -1
+        tch = False
+        for t in range(P):
+            if box_t[t, k, 0] < b0:
+                b0 = box_t[t, k, 0]
+            if box_t[t, k, 1] > b1:
+                b1 = box_t[t, k, 1]
+            if box_t[t, k, 2] < b2:
+                b2 = box_t[t, k, 2]
+            if box_t[t, k, 3] > b3:
+                b3 = box_t[t, k, 3]
+            if touches_t[t, k]:
+                tch = True
+        box[k, 0] = b0
+        box[k, 1] = b1
+        box[k, 2] = b2
+        box[k, 3] = b3
+        touches[k] = tch
+    return box, touches
+
+
 def _boxes(labels, n):
     """First and last row and column of each footprint, and whether it
     touches another's."""
-    ny, nx = labels.shape
-    box = np.empty((n, 4), np.int64)
-    box[:, 0], box[:, 1], box[:, 2], box[:, 3] = ny, -1, nx, -1
-    touches = np.zeros(n, np.bool_)
-    for y in range(ny):
-        for x in range(nx):
-            k = labels[y, x] - 1
-            if k < 0:
-                continue
-            b = box[k]
-            b[0], b[1] = min(b[0], y), max(b[1], y)
-            b[2], b[3] = min(b[2], x), max(b[3], x)
-            for dy, dx in ((0, 1), (1, -1), (1, 0), (1, 1)):
-                yy, xx = y + dy, x + dx
-                if yy < ny and 0 <= xx < nx:
-                    other = labels[yy, xx] - 1
-                    if other >= 0 and other != k:
-                        touches[k] = touches[other] = True
-    return box, touches
+    n_threads = max(int(get_num_threads()), 1)
+    return _boxes_par(labels, int(n), n_threads)
 
 
 @njit(cache=True, parallel=True)

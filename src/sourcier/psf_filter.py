@@ -56,18 +56,30 @@ def jacobians_batch(wcs, x, y, origin=0, h=1.0):
     return out
 
 
-def _to_tile_grid_flux(stamp, j_ccd, j_tile, size):
+def _to_tile_grid_flux(stamp, j_ccd, j_tile, size, _dt=None):
     """Resample a centred CCD-pixel stamp onto a centred tile-pixel grid,
     preserving flux per unit sky area through ``|det(inv(j_ccd) @ j_tile)|``."""
-    a = np.linalg.solve(j_ccd, j_tile)          # tile offsets -> CCD offsets
-    c_out = (size - 1) / 2.0
-    c_in = (np.array(stamp.shape) - 1) / 2.0
-    iy, ix = np.mgrid[0:size, 0:size].astype(float)
-    dt = np.stack([ix - c_out, iy - c_out])     # (x, y) tile offsets
-    dc = np.tensordot(a, dt, axes=(1, 0))       # (x, y) CCD offsets
-    coords = np.stack([dc[1] + c_in[0], dc[0] + c_in[1]])
+    # Closed-form 2x2 solve for a = inv(j_ccd) @ j_tile
+    j00, j01 = j_ccd[0, 0], j_ccd[0, 1]
+    j10, j11 = j_ccd[1, 0], j_ccd[1, 1]
+    inv_det = 1.0 / (j00 * j11 - j01 * j10)
+    a00 = (j11 * j_tile[0, 0] - j01 * j_tile[1, 0]) * inv_det
+    a01 = (j11 * j_tile[0, 1] - j01 * j_tile[1, 1]) * inv_det
+    a10 = (-j10 * j_tile[0, 0] + j00 * j_tile[1, 0]) * inv_det
+    a11 = (-j10 * j_tile[0, 1] + j00 * j_tile[1, 1]) * inv_det
+    if _dt is None:
+        c_out = (size - 1) / 2.0
+        iy, ix = np.mgrid[0:size, 0:size].astype(float)
+        dt_x, dt_y = ix - c_out, iy - c_out
+    else:
+        dt_x, dt_y = _dt
+    c_in_y = (stamp.shape[0] - 1) / 2.0
+    c_in_x = (stamp.shape[1] - 1) / 2.0
+    coords = np.empty((2, size, size), dtype=np.float64)
+    coords[0] = a10 * dt_x + a11 * dt_y + c_in_y
+    coords[1] = a00 * dt_x + a01 * dt_y + c_in_x
     out = ndimage.map_coordinates(stamp, coords, order=3, mode="constant")
-    return out * abs(np.linalg.det(a))
+    return out * abs(a00 * a11 - a01 * a10)
 
 
 def to_tile_grid(stamp, j_ccd, j_tile, size):
@@ -519,7 +531,10 @@ def solve_coadd_exposure_weights(
         )
     X, Y, w_pix = X[pos], Y[pos], w_pix[pos]
     ra, dec = tile_wcs.all_pix2world(X, Y, 0)
-    trig = (np.radians(ra), np.sin(np.radians(dec)), np.cos(np.radians(dec)))
+    ra_r = np.radians(ra)
+    dec_r = np.radians(dec)
+    cos_d = np.cos(dec_r)
+    xyz = (cos_d * np.cos(ra_r), cos_d * np.sin(ra_r), np.sin(dec_r))
 
     cov = np.zeros((len(X), n_exp), dtype=np.bool_)
     near_edge = np.zeros(len(X), dtype=np.bool_)
@@ -528,7 +543,7 @@ def solve_coadd_exposure_weights(
         xlo, xhi, ylo, yhi = _ccd_bounds(c, ccd_size)
         pad = min(5.0, 0.02 * min(xhi - xlo, yhi - ylo))
         near = np.flatnonzero(
-            ccd_candidate_mask(c["wcs"], ra, dec, [xlo, xhi, ylo, yhi], _trig=trig)
+            ccd_candidate_mask(c["wcs"], ra, dec, [xlo, xhi, ylo, yhi], _xyz=xyz)
         )
         if len(near) == 0:
             continue
@@ -704,40 +719,49 @@ def coadd_r_psfs(
         )
     fin_idx = np.flatnonzero(finite)
     ra_f, dec_f = ra[fin_idx], dec[fin_idx]
-    trig = (
-        np.radians(ra_f),
-        np.sin(np.radians(dec_f)),
-        np.cos(np.radians(dec_f)),
-    )
+    ra_fr = np.radians(ra_f)
+    dec_fr = np.radians(dec_f)
+    cos_df = np.cos(dec_fr)
+    xyz_f = (cos_df * np.cos(ra_fr), cos_df * np.sin(ra_fr), np.sin(dec_fr))
 
     cov = np.zeros((n_obj, n_exp), dtype=np.bool_)
     ccd_of = np.full((n_obj, n_exp), -1, dtype=np.int32)
-    for ci, c in enumerate(ccds):
-        if len(fin_idx) == 0:
-            break
-        ei = exp_idx[c["exp"]]
-        xlo, xhi, ylo, yhi = _ccd_bounds(c, ccd_size)
-        near_f = np.flatnonzero(
-            ccd_candidate_mask(
-                c["wcs"], ra_f, dec_f, [xlo, xhi, ylo, yhi], _trig=trig
-            )
-        )
-        if len(near_f) == 0:
-            continue
-        try:
-            px, py = c["wcs"].all_world2pix(
-                ra_f[near_f], dec_f[near_f], 0, quiet=True
-            )
-        except InvalidCoordinateError:
-            continue
-        on = (px > xlo) & (px < xhi) & (py > ylo) & (py < yhi)
-        if on.any():
-            hit = fin_idx[near_f[on]]
-            cov[hit, ei] = True
-            ccd_of[hit, ei] = ci
+    n_threads = max(int(claimed()), 1)
 
-    if eval_psf is None:
-        eval_psf = _default_eval_psf
+    if len(fin_idx) > 0:
+        ccds_by_exp = [[] for _ in range(n_exp)]
+        for ci, c in enumerate(ccds):
+            ccds_by_exp[exp_idx[c["exp"]]].append((ci, c))
+
+        def _cover_exp(ei):
+            for ci, c in ccds_by_exp[ei]:
+                xlo, xhi, ylo, yhi = _ccd_bounds(c, ccd_size)
+                near_f = np.flatnonzero(
+                    ccd_candidate_mask(
+                        c["wcs"], ra_f, dec_f, [xlo, xhi, ylo, yhi], _xyz=xyz_f
+                    )
+                )
+                if len(near_f) == 0:
+                    continue
+                try:
+                    px, py = c["wcs"].all_world2pix(
+                        ra_f[near_f], dec_f[near_f], 0, quiet=True
+                    )
+                except InvalidCoordinateError:
+                    continue
+                on = (px > xlo) & (px < xhi) & (py > ylo) & (py < yhi)
+                if on.any():
+                    hit = fin_idx[near_f[on]]
+                    cov[hit, ei] = True
+                    ccd_of[hit, ei] = ci
+
+        if n_threads == 1 or n_exp <= 1:
+            for ei in range(n_exp):
+                _cover_exp(ei)
+        else:
+            with ThreadPoolExecutor(max_workers=min(n_threads, n_exp)) as pool:
+                list(pool.map(_cover_exp, range(n_exp)))
+
     ny, nx = tile_shape
     packed_cov = np.packbits(cov, axis=1)
 
@@ -753,6 +777,17 @@ def coadd_r_psfs(
             0,
         )
         cell = (cy * nc + cx).astype(np.uint16)
+        nb = packed_cov.shape[1]
+        if nb <= 6:
+            # Pack into uint64 for fast 1D unique without void-dtype overhead.
+            key_bytes = np.zeros((n_obj, 8), dtype=np.uint8)
+            key_bytes[:, :nb] = packed_cov
+            key_bytes[:, nb : nb + 2] = cell.view(np.uint8).reshape(n_obj, 2)
+            key_u64 = key_bytes.view(np.uint64).ravel()
+            _, inv_g, cnt_g = np.unique(
+                key_u64, return_inverse=True, return_counts=True
+            )
+            return inv_g, cnt_g
         key = np.hstack([packed_cov, cell.view(np.uint8).reshape(n_obj, 2)])
         _, inv_g, cnt_g = np.unique(
             key, axis=0, return_inverse=True, return_counts=True
@@ -796,8 +831,13 @@ def coadd_r_psfs(
             tile_wcs, eval_x[eval_fin], eval_y[eval_fin]
         )
 
-    psf_acc = np.zeros((n_eval, size, size), dtype=np.float64)
-    wgt_sum = np.zeros(n_eval, dtype=np.float64)
+    c_out = (size - 1) / 2.0
+    iy_g, ix_g = np.mgrid[0:size, 0:size].astype(float)
+    dt_grid = (ix_g - c_out, iy_g - c_out)
+
+    # Evaluate PSF models on the main thread (eval_psf / wing_fn may not be
+    # thread-safe) and collect resampling work to run in parallel.
+    resample_batches = []
     n_used_ccds = 0
     for ci, c in enumerate(ccds):
         ei = exp_idx[c["exp"]]
@@ -837,10 +877,30 @@ def coadd_r_psfs(
             )
         jc_all = jacobians_batch(c["wcs"], cx, cy)
         wt = float(weights_by_exp[c["exp"]])
+        resample_batches.append((g_idx, stamps, jc_all, wt))
+
+    psf_acc = np.zeros((n_eval, size, size), dtype=np.float64)
+    wgt_sum = np.zeros(n_eval, dtype=np.float64)
+
+    def _resample_batch(batch):
+        g_idx, stamps, jc_all, wt = batch
+        res = np.empty((len(g_idx), size, size), dtype=np.float64)
         for k, g in enumerate(g_idx):
-            p_tile = _to_tile_grid_flux(stamps[k], jc_all[k], jt_all[g], size)
-            psf_acc[g] += wt * p_tile
-            wgt_sum[g] += wt
+            res[k] = wt * _to_tile_grid_flux(
+                stamps[k], jc_all[k], jt_all[g], size, _dt=dt_grid
+            )
+        return g_idx, res, wt
+
+    if n_threads == 1 or len(resample_batches) <= 1:
+        for batch in resample_batches:
+            g_idx, res, wt = _resample_batch(batch)
+            psf_acc[g_idx] += res
+            wgt_sum[g_idx] += wt
+    else:
+        with ThreadPoolExecutor(max_workers=n_threads) as pool:
+            for g_idx, res, wt in pool.map(_resample_batch, resample_batches):
+                psf_acc[g_idx] += res
+                wgt_sum[g_idx] += wt
 
     ok = wgt_sum > 0.0
     if not np.any(ok):

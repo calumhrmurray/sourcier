@@ -3,7 +3,7 @@
 import numpy as np
 from astropy.io import fits
 from astropy.wcs import WCS
-from numba import njit
+from numba import get_num_threads, njit, prange
 
 from . import choice
 from . import core as detection
@@ -19,15 +19,34 @@ def read_kernel(path):
     return np.array(rows, float)
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True)
+def _flags_under_par(labels, flags, n, n_threads):
+    ny, nx = labels.shape
+    if n == 0:
+        return np.zeros(0, np.int32)
+    P = min(n_threads, max(ny // 64, 1)) if (ny * nx >= 262144 and n_threads > 1) else 1
+    out_t = np.zeros((P, n + 1), np.int32)
+    for t in prange(P):
+        y0 = (ny * t) // P
+        y1 = (ny * (t + 1)) // P
+        for y in range(y0, y1):
+            for x in range(nx):
+                lab = labels[y, x]
+                if lab > 0:
+                    out_t[t, lab] |= flags[y, x]
+    out = np.zeros(n, np.int32)
+    for k in prange(n):
+        acc = np.int32(0)
+        for t in range(P):
+            acc |= out_t[t, k + 1]
+        out[k] = acc
+    return out
+
+
 def flags_under(labels, flags, n):
     """Flags of the pixels of each footprint, OR'ed."""
-    out = np.zeros(n + 1, np.int32)
-    for y in range(labels.shape[0]):
-        for x in range(labels.shape[1]):
-            if labels[y, x] > 0:
-                out[labels[y, x]] |= flags[y, x]
-    return out[1:]
+    n_threads = max(int(get_num_threads()), 1)
+    return _flags_under_par(labels, flags, int(n), n_threads)
 
 
 def cut(array, x, y, size, fill):
@@ -47,13 +66,42 @@ def cut(array, x, y, size, fill):
     return out
 
 
+@njit(cache=True, parallel=True)
+def _stamps_kernel(image, var, labels, x, y, size, masked):
+    ny, nx = image.shape
+    n = len(x)
+    out = np.empty((n, size, size), np.float32)
+    half = size // 2
+    for k in prange(n):
+        own = k + 1
+        x0 = int(x[k] - 1.0 + 0.49999) - half
+        y0 = int(y[k] - 1.0 + 0.49999) - half
+        for sy in range(size):
+            iy = y0 + sy
+            if 0 <= iy < ny:
+                for sx in range(size):
+                    ix = x0 + sx
+                    if 0 <= ix < nx:
+                        lab = labels[iy, ix]
+                        if (lab == 0 or lab == own) and np.isfinite(var[iy, ix]):
+                            out[k, sy, sx] = np.float32(image[iy, ix])
+                        else:
+                            out[k, sy, sx] = masked
+                    else:
+                        out[k, sy, sx] = masked
+            else:
+                for sx in range(size):
+                    out[k, sy, sx] = masked
+    return out
+
+
 def stamps(image, var, labels, x, y, size):
     """``VIGNET``: a stamp per object (:func:`cut`), :data:`MASKED` off the
     image, where there are no data and on other objects."""
-    label = cut(labels, x, y, size, detection.NO_ROW)
-    own = np.arange(1, len(x) + 1)[:, None, None]
-    good = ((label == 0) | (label == own)) & cut(np.isfinite(var), x, y, size, False)
-    return np.where(good, cut(image, x, y, size, 0), np.float32(MASKED))
+    return _stamps_kernel(
+        image, var, labels, np.asarray(x, np.float64), np.asarray(y, np.float64),
+        int(size), np.float32(MASKED),
+    )
 
 
 def magnitudes(flux, error, zero_point):

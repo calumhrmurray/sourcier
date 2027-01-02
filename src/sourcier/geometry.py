@@ -4,7 +4,7 @@ import numpy as np
 
 
 def ccd_candidate_mask(
-    w, ra, dec, ccd_size, margin_frac=0.5, *, _trig=None
+    w, ra, dec, ccd_size, margin_frac=0.5, *, _trig=None, _xyz=None
 ):
     """CCD Candidate Mask.
 
@@ -64,6 +64,12 @@ def ccd_candidate_mask(
         for idx in range(4)
     )
     cos_thresh = np.cos(radius * (1.0 + margin_frac))
+
+    if _xyz is not None:
+        ux, uy, uz = _xyz
+        u0x = cos_d0 * np.cos(ra0)
+        u0y = cos_d0 * np.sin(ra0)
+        return (u0x * ux + u0y * uy + sin_d0 * uz) > cos_thresh
 
     if _trig is not None:
         ra_r, sin_dec, cos_dec = _trig
