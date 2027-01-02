@@ -31,7 +31,7 @@ from scipy.spatial import cKDTree
 
 from .core import NO_ROW
 
-# Closest an island may lie to a round footprint (pixels, centre to centre)
+# Closest an island may lie to a round footprint (pixels, edge to edge)
 # and still be a new object. Larger than a new object's disc.
 MIN_SEP = 5.0
 
@@ -81,7 +81,7 @@ def assign_islands(seg, detected, min_sep=MIN_SEP):
         one = DET_OWN if n_obj[isl] == 1 else DET_SHARED
         status[int(lab)] = max(one, status.get(int(lab), 0))
 
-    boxes = ndimage.find_objects(islands)
+    boxes = ndimage.find_objects(islands) if n_isl else []
     pad = int(np.ceil(min_sep))
     min_sep2 = float(min_sep) ** 2
     new = []
@@ -114,14 +114,19 @@ def assign_islands(seg, detected, min_sep=MIN_SEP):
 
 
 def island_peaks(image, islands, which, boxes=None):
-    """0-based (x, y) of the brightest pixel of ``image`` in each island of ``which``."""
+    """0-based (x, y) of the brightest finite pixel of ``image`` in each island of ``which``."""
     if boxes is None:
-        boxes = ndimage.find_objects(islands)
+        boxes = ndimage.find_objects(islands) if len(which) else []
     peaks = np.empty((len(which), 2))
     for k, isl in enumerate(which):
         sl_y, sl_x = boxes[int(isl) - 1]
-        inside = np.where(islands[sl_y, sl_x] == isl, image[sl_y, sl_x], -np.inf)
-        y, x = np.unravel_index(np.argmax(inside), inside.shape)
+        mask = islands[sl_y, sl_x] == isl
+        vals = image[sl_y, sl_x]
+        inside = np.where(mask & np.isfinite(vals), vals, -np.inf)
+        if np.isfinite(inside).any():
+            y, x = np.unravel_index(np.argmax(inside), inside.shape)
+        else:
+            y, x = np.unravel_index(np.argmax(mask), mask.shape)
         peaks[k] = sl_x.start + x, sl_y.start + y
     return peaks
 
@@ -130,20 +135,29 @@ def draw_discs(seg, peaks, first, radius=DISC_RADIUS):
     """Write a disc around each peak on the sky pixels of ``seg``, in place.
 
     The labels count up from ``first``. Where discs overlap, a pixel goes to
-    the nearest peak.
+    the nearest peak (ties broken deterministically by peak coordinates).
     """
+    peaks = np.asarray(peaks, dtype=float)
+    if len(peaks) == 0:
+        return
     half = int(np.ceil(radius)) + 1
     ny, nx = seg.shape
     for lab, (x, y) in enumerate(peaks, first):
-        x0, x1 = max(int(x) - half, 0), min(int(x) + half + 2, nx)
-        y0, y1 = max(int(y) - half, 0), min(int(y) + half + 2, ny)
+        x0, x1 = max(int(np.floor(x)) - half, 0), min(int(np.floor(x)) + half + 2, nx)
+        y0, y1 = max(int(np.floor(y)) - half, 0), min(int(np.floor(y)) + half + 2, ny)
+        if x0 >= x1 or y0 >= y1:
+            continue
         gy, gx = np.mgrid[y0:y1, x0:x1]
         cut = seg[y0:y1, x0:x1]
         r2 = (gx - x) ** 2 + (gy - y) ** 2
         free = cut == 0
         ours = cut >= first
-        px, py = peaks[cut[ours] - first].T
-        free[ours] = r2[ours] < (gx[ours] - px) ** 2 + (gy[ours] - py) ** 2
+        if ours.any():
+            px, py = peaks[cut[ours] - first].T
+            prev_r2 = (gx[ours] - px) ** 2 + (gy[ours] - py) ** 2
+            free[ours] = (r2[ours] < prev_r2) | (
+                (r2[ours] == prev_r2) & ((x < px) | ((x == px) & (y < py)))
+            )
         cut[(r2 <= radius**2) & free] = lab
 
 
@@ -177,7 +191,8 @@ def choose(labels, level, detected, image):
     new = new[~np.isin(new, lit)]
     kept = np.array(sorted(status), int)
     # The last entry is that of the label NO_ROW, -1.
-    number = np.full(labels.max() + 2, NO_ROW, labels.dtype)
+    max_lab = int(labels.max()) if labels.size else 0
+    number = np.full(max(max_lab, 0) + 2, NO_ROW, labels.dtype)
     number[0] = 0
     number[kept] = np.arange(1, len(kept) + 1)
     labels = number[labels]
