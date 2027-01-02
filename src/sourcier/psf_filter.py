@@ -791,11 +791,11 @@ def coadd_r_psfs(
         cell = (cy * nc + cx).astype(np.uint16)
         nb = packed_cov.shape[1]
         if nb <= 6:
-            # Pack into uint64 for fast 1D unique without void-dtype overhead.
+            # Pack into big-endian uint64 so 1D sort matches lexicographical axis=0 order.
             key_bytes = np.zeros((n_obj, 8), dtype=np.uint8)
             key_bytes[:, :nb] = packed_cov
             key_bytes[:, nb : nb + 2] = cell.view(np.uint8).reshape(n_obj, 2)
-            key_u64 = key_bytes.view(np.uint64).ravel()
+            key_u64 = key_bytes.view(">u8").astype(np.uint64).ravel()
             _, inv_g, cnt_g = np.unique(
                 key_u64, return_inverse=True, return_counts=True
             )
@@ -847,50 +847,6 @@ def coadd_r_psfs(
     iy_g, ix_g = np.mgrid[0:size, 0:size].astype(float)
     dt_grid = (ix_g - c_out, iy_g - c_out)
 
-    # Evaluate PSF models on the main thread (eval_psf / wing_fn may not be
-    # thread-safe) and collect resampling work to run in parallel.
-    resample_batches = []
-    n_used_ccds = 0
-    for ci, c in enumerate(ccds):
-        ei = exp_idx[c["exp"]]
-        g_idx = np.flatnonzero((eval_ccd[:, ei] == ci) & eval_fin)
-        if len(g_idx) == 0:
-            continue
-        try:
-            cx, cy = c["wcs"].all_world2pix(
-                eval_ra[g_idx], eval_dec[g_idx], 0, quiet=True
-            )
-        except InvalidCoordinateError:
-            continue
-        # Every CCD whose photons are in the coadd enters the coadd PSF.
-        stamps = eval_psf(
-            c["psf_path"],
-            np.column_stack([cx + 1.0, cy + 1.0]),
-            star_thresh=1,
-            chi2_thresh=np.inf,
-            reserve_verdict=False,
-        )
-        if not isinstance(stamps, np.ndarray):
-            continue
-        n_used_ccds += 1
-        if wing:
-            stamps = wing_fn(stamps)
-            # Crop with margin around size x size before spline resampling;
-            # unit-sum normalization over the winged stamp is preserved.
-            crop = min(stamps.shape[-1], size + 20)
-            if crop % 2 == 0:
-                crop = min(stamps.shape[-1], crop + 1)
-            pad = (stamps.shape[-1] - crop) // 2
-            if pad > 0:
-                stamps = stamps[:, pad:-pad, pad:-pad]
-        else:
-            stamps = stamps / np.maximum(
-                stamps.sum(axis=(1, 2), keepdims=True), 1e-30
-            )
-        jc_all = jacobians_batch(c["wcs"], cx, cy)
-        wt = float(weights_by_exp[c["exp"]])
-        resample_batches.append((g_idx, stamps, jc_all, wt))
-
     psf_acc = np.zeros((n_eval, size, size), dtype=np.float64)
     wgt_sum = np.zeros(n_eval, dtype=np.float64)
 
@@ -903,16 +859,72 @@ def coadd_r_psfs(
             )
         return g_idx, res, wt
 
-    if n_threads == 1 or len(resample_batches) <= 1:
-        for batch in resample_batches:
-            g_idx, res, wt = _resample_batch(batch)
-            psf_acc[g_idx] += res
-            wgt_sum[g_idx] += wt
-    else:
-        with ThreadPoolExecutor(max_workers=n_threads) as pool:
-            for g_idx, res, wt in pool.map(_resample_batch, resample_batches):
+    def _flush(pool, batches):
+        if not batches:
+            return
+        if pool is None or len(batches) == 1:
+            for batch in batches:
+                g_idx, res, wt = _resample_batch(batch)
                 psf_acc[g_idx] += res
                 wgt_sum[g_idx] += wt
+        else:
+            for g_idx, res, wt in pool.map(_resample_batch, batches):
+                psf_acc[g_idx] += res
+                wgt_sum[g_idx] += wt
+        batches.clear()
+
+    # Evaluate PSF models on the main thread (eval_psf / wing_fn may not be
+    # thread-safe) and flush resampling in small batches to keep memory flat.
+    resample_batches = []
+    batch_limit = max(2 * n_threads, 4)
+    n_used_ccds = 0
+    pool = ThreadPoolExecutor(max_workers=n_threads) if n_threads > 1 else None
+    try:
+        for ci, c in enumerate(ccds):
+            ei = exp_idx[c["exp"]]
+            g_idx = np.flatnonzero((eval_ccd[:, ei] == ci) & eval_fin)
+            if len(g_idx) == 0:
+                continue
+            try:
+                cx, cy = c["wcs"].all_world2pix(
+                    eval_ra[g_idx], eval_dec[g_idx], 0, quiet=True
+                )
+            except InvalidCoordinateError:
+                continue
+            # Every CCD whose photons are in the coadd enters the coadd PSF.
+            stamps = eval_psf(
+                c["psf_path"],
+                np.column_stack([cx + 1.0, cy + 1.0]),
+                star_thresh=1,
+                chi2_thresh=np.inf,
+                reserve_verdict=False,
+            )
+            if not isinstance(stamps, np.ndarray):
+                continue
+            n_used_ccds += 1
+            if wing:
+                stamps = wing_fn(stamps)
+                # Crop with margin around size x size before spline resampling;
+                # unit-sum normalization over the winged stamp is preserved.
+                crop = min(stamps.shape[-1], size + 20)
+                if crop % 2 == 0:
+                    crop = min(stamps.shape[-1], crop + 1)
+                pad = (stamps.shape[-1] - crop) // 2
+                if pad > 0:
+                    stamps = stamps[:, pad:-pad, pad:-pad]
+            else:
+                stamps = stamps / np.maximum(
+                    stamps.sum(axis=(1, 2), keepdims=True), 1e-30
+                )
+            jc_all = jacobians_batch(c["wcs"], cx, cy)
+            wt = float(weights_by_exp[c["exp"]])
+            resample_batches.append((g_idx, stamps, jc_all, wt))
+            if len(resample_batches) >= batch_limit:
+                _flush(pool, resample_batches)
+        _flush(pool, resample_batches)
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
 
     ok = wgt_sum > 0.0
     if not np.any(ok):
