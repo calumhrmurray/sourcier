@@ -190,22 +190,24 @@ STRIP = 512
 
 
 def smooth(image, var, kernel):
-    """Filter an image for detection.
+    """Filter an image for detection with inverse-variance weights.
 
-    A pixel without data takes no part; the filter's weight goes to the
-    others. So a footprint runs over the bad pixels at its edge or inside it,
-    and a bad column does not split it. Where more than half of the filter's
-    weight is on pixels without data, a bad pixel is as significant as the
-    light around it but fainter, so no peak lies inside a masked area.
-
-    @sc [decision:detection.zero_weight_interpolation]
+    Each valid pixel enters with weight ``1 / var``; pixels without data
+    (infinite or non-positive ``var``, or non-finite ``image``) enter with
+    weight 0. The filtered value ``((w * I) * K) / (w * K)`` and its exact
+    noise ``sqrt(w * K^2) / (w * K)`` give the optimal matched-filter
+    signal-to-noise ``((w * I) * K) / sqrt(w * K^2)`` right up to mask edges
+    and across weight steps. Where more than half of the kernel's unweighted
+    support lies on masked pixels, both ``filt`` and ``noise`` are scaled down
+    by ``share / 0.5`` so significance is unchanged while no peak forms inside
+    a mask.
 
     Parameters
     ----------
     image : numpy.ndarray
         The image, sky subtracted.
     var : numpy.ndarray
-        Its noise variance; infinite where there are no data.
+        Its noise variance; infinite or non-positive where there are no data.
     kernel : numpy.ndarray
         The filter, of odd sides.
 
@@ -216,6 +218,7 @@ def smooth(image, var, kernel):
         no data.
     """
     kernel = np.asarray(kernel, np.float32) / np.sum(kernel, dtype=np.float32)
+    kernel2 = kernel * kernel
     half = kernel.shape[0] // 2
     filt = np.empty(image.shape, np.float32)
     noise = np.empty(image.shape, np.float32)
@@ -224,21 +227,40 @@ def smooth(image, var, kernel):
         """Rows ``top`` to ``top + STRIP``."""
         low = max(top - half, 0)
         rows, own = slice(low, top + STRIP + half), slice(top - low, top - low + STRIP)
-        good = np.isfinite(var[rows])
+        img_s = image[rows]
+        var_s = var[rows]
+        good = np.isfinite(var_s) & (var_s > 0) & np.isfinite(img_s)
+        if not np.any(good):
+            filt[top:top + STRIP] = 0
+            noise[top:top + STRIP] = 0
+            return
+
+        # Scale weights to O(1) in float32; v_ref cancels identically in both
+        # filt and noise and prevents float32 overflow/underflow at extreme scales.
+        v_ref = float(np.median(var_s[good]))
+        v_ref32 = np.float32(v_ref)
+        clean_var = np.where(good, var_s, v_ref32).astype(np.float32)
+        w = np.where(good, v_ref32 / clean_var, np.float32(0.0)).astype(np.float32)
+        clean_img = np.where(good, img_s, np.float32(0.0)).astype(np.float32)
 
         def blur(values, weights):
-            values = np.where(good, values, 0).astype(np.float32)
             return oaconvolve(values, weights, "same")[own]
 
-        # The filter's weight on pixels with data: 1 but near those without
-        # and at the image's edge.
-        share = blur(1, kernel)
-        some = share > 1e-3
-        share = np.maximum(share, np.where(good[own], 1e-3, 0.5))
-        light = blur(image[rows], kernel) / share
-        sigma = np.sqrt(np.maximum(blur(var[rows], kernel ** 2), 0)) / share
-        filt[top:top + STRIP] = np.where(some, light, 0)
-        noise[top:top + STRIP] = np.where(some, sigma, 0)
+        num = blur(w * clean_img, kernel)
+        w_sum = blur(w, kernel)
+        v_sum = np.maximum(blur(w, kernel2), np.float32(0.0))
+        share = blur(good.astype(np.float32), kernel)
+        some = (share > 1e-3) & (w_sum > 0) & (v_sum > 0)
+        safe_w = np.where(some, w_sum, np.float32(1.0))
+        scale_mask = np.where(
+            good[own],
+            np.float32(1.0),
+            np.minimum(np.float32(1.0), share / np.float32(0.5)),
+        )
+        light = (num / safe_w) * scale_mask
+        sigma = (np.sqrt(v_ref32) * np.sqrt(v_sum) / safe_w) * scale_mask
+        filt[top:top + STRIP] = np.where(some, light, np.float32(0.0))
+        noise[top:top + STRIP] = np.where(some, sigma, np.float32(0.0))
 
     with ThreadPoolExecutor(get_num_threads()) as pool:
         list(pool.map(fill, range(0, len(image), STRIP)))
@@ -258,7 +280,7 @@ def _find(parent, x):
 
 
 @njit(cache=True)
-def _flood(filt, noise, order, depth, minarea):
+def _flood(filt, noise, order, depth, minarea, min_contrast=0.0):
     """Labels of :func:`segment`; ``order`` holds the flat indices of the pixels
     above threshold, brightest first."""
     ny, nx = filt.shape
@@ -310,7 +332,10 @@ def _flood(filt, noise, order, depth, minarea):
             if g == top:
                 continue
             high = filt.flat[peak[g]]
-            if high - value < depth * noise.flat[peak[g]]:
+            req = depth * noise.flat[peak[g]]
+            if min_contrast > 0.0 and min_contrast * value > req:
+                req = min_contrast * value
+            if high - value < req:
                 obj[g] = _find(obj, host)
             group[g] = top
         labels[y, x] = _find(obj, best) + 1
@@ -337,7 +362,7 @@ def _flood(filt, noise, order, depth, minarea):
     return labels, peaks[rank], host
 
 
-def segment(filt, noise, nsigma, depth=DEPTH, minarea=MIN_AREA):
+def segment(filt, noise, nsigma, depth=DEPTH, minarea=MIN_AREA, min_contrast=0.0):
     """Footprints of the objects of a filtered image.
 
     Parameters
@@ -348,6 +373,16 @@ def segment(filt, noise, nsigma, depth=DEPTH, minarea=MIN_AREA):
         Its noise at each pixel; 0 or infinite where there are no data.
     nsigma : float
         Threshold, in units of ``noise``.
+    depth : float, optional
+        Minimum peak prominence above a saddle, in units of ``noise``
+        (default :data:`DEPTH`).
+    minarea : int, optional
+        Fewest pixels of a footprint (default :data:`MIN_AREA`).
+    min_contrast : float, optional
+        Minimum fractional prominence ``(peak - saddle) / saddle`` required to
+        split a secondary peak from a brighter host (default ``0.0``). Guards
+        against shredding bright spirals when using lower ``depth`` or sharper
+        deblending kernels.
 
     Returns
     -------
@@ -362,7 +397,7 @@ def segment(filt, noise, nsigma, depth=DEPTH, minarea=MIN_AREA):
     above = np.flatnonzero((filt > nsigma * noise) & (noise > 0))
     order = above[np.argsort(-filt.ravel()[above], kind="stable")]
     labels, peaks, host = _flood(
-        np.ascontiguousarray(filt), noise, order, depth, minarea
+        np.ascontiguousarray(filt), noise, order, float(depth), int(minarea), float(min_contrast)
     )
     return labels, np.column_stack(np.divmod(peaks, filt.shape[1])), host
 
@@ -443,38 +478,261 @@ def wings(labels, peaks, height, threshold, beta=WING_BETA):
 
 
 # Annulus [pixels] whose median is the light an object stands on.
-# @sc [decision:detection.spurious_detection_cleaning]
 RING = 7, 11
 
 
+def _half_ring_offsets(inner, outer):
+    """Integer ``(dy, dx)`` offsets for one half of the annulus ``inner <= r <= outer``."""
+    h = int(np.ceil(outer))
+    dy, dx = np.mgrid[0:h + 1, -h:h + 1]
+    r = np.hypot(dy, dx)
+    half = (r >= inner) & (r <= outer) & ((dy > 0) | (dx > 0))
+    return dy[half].astype(np.int64), dx[half].astype(np.int64)
+
+
+@njit(cache=True, parallel=True)
+def _ring_background_nb(image, noise, rows, cols, dy, dx, quantile):
+    """Opposite-pair ring quantile excluding off-image and masked pixels."""
+    ny, nx = image.shape
+    n_obj = len(rows)
+    n_pairs = len(dy)
+    out = np.zeros(n_obj, np.float64)
+    for k in prange(n_obj):
+        y0 = rows[k]
+        x0 = cols[k]
+        buf = np.empty(n_pairs, np.float64)
+        m = 0
+        for p in range(n_pairs):
+            yp = y0 + dy[p]
+            xp = x0 + dx[p]
+            ym = y0 - dy[p]
+            xm = x0 - dx[p]
+            if 0 <= yp < ny and 0 <= xp < nx and 0 <= ym < ny and 0 <= xm < nx:
+                np_ = noise[yp, xp]
+                nm_ = noise[ym, xm]
+                if np_ > 0 and nm_ > 0 and np.isfinite(np_) and np.isfinite(nm_):
+                    vp = image[yp, xp]
+                    vm = image[ym, xm]
+                    if np.isfinite(vp) and np.isfinite(vm):
+                        buf[m] = 0.5 * (vp + vm)
+                        m += 1
+        if m > 0:
+            s = np.sort(buf[:m])
+            pos = quantile * (m - 1)
+            lo = int(np.floor(pos))
+            hi = min(lo + 1, m - 1)
+            out[k] = s[lo] + (pos - lo) * (s[hi] - s[lo])
+    return out
+
+
+def ring_background(image, noise, rows, cols, inner, outer, quantile=0.5):
+    """Surrounding light at ``(rows, cols)`` via opposite-pair ring averages.
+
+    For each offset ``(dy, dx)`` in the half-annulus ``inner <= r <= outer``,
+    averages ``image[y + dy, x + dx]`` and ``image[y - dy, x - dx]`` so linear
+    halo gradients cancel identically, and takes ``quantile`` across all valid
+    pairs. Pairs touching masked pixels (``noise <= 0`` or non-finite) or the
+    image boundary are excluded; returns ``0`` where no valid pair exists.
+    """
+    rows = np.asarray(rows, dtype=np.int64)
+    cols = np.asarray(cols, dtype=np.int64)
+    if rows.size == 0:
+        return np.empty(0, dtype=np.float64)
+    dy, dx = _half_ring_offsets(inner, outer)
+    if dy.size == 0:
+        return np.zeros(rows.size, dtype=np.float64)
+    return _ring_background_nb(
+        np.ascontiguousarray(image, dtype=np.float64),
+        np.ascontiguousarray(noise, dtype=np.float64),
+        np.ascontiguousarray(rows),
+        np.ascontiguousarray(cols),
+        dy,
+        dx,
+        float(quantile),
+    )
+
+
+def rise(image, noise, rows, cols, inner, outer):
+    """How far ``image`` at ``(rows, cols)`` stands above the light around it,
+    in units of ``noise`` there.
+
+    The surrounding light is the median of opposite-pair averages in the
+    annulus ``inner <= r <= outer`` pixels (:func:`ring_background`). Opposite
+    pairs cancel linear halo gradients, the median rejects neighbouring
+    sources, and pairs touching masked pixels (``noise <= 0`` or non-finite)
+    or the image boundary are excluded.
+    """
+    rows = np.asarray(rows, dtype=np.int64)
+    cols = np.asarray(cols, dtype=np.int64)
+    if rows.size == 0:
+        return np.empty(0, dtype=np.float64)
+    bg = ring_background(image, noise, rows, cols, inner, outer, quantile=0.5)
+    val = np.asarray(image, dtype=np.float64)[rows, cols]
+    sig = np.asarray(noise, dtype=np.float64)[rows, cols]
+    good = np.isfinite(sig) & (sig > 0) & np.isfinite(val)
+    out = np.zeros(rows.size, dtype=np.float64)
+    out[good] = (val[good] - bg[good]) / sig[good]
+    return out
+
+
 @njit(cache=True)
-def _under(filt, labels, peaks, host):
+def _windowed_centres(labels, image, box, ids):
+    """Isotropic Gaussian-windowed centroids ``(row, col)`` of footprints ``ids``."""
+    n = len(ids)
+    cy_out = np.empty(n, np.float64)
+    cx_out = np.empty(n, np.float64)
+    for idx in range(n):
+        lab = ids[idx]
+        y0, y1, x0, x1 = box[lab - 1]
+        cnt = 0
+        for r in range(y0, y1 + 1):
+            for c in range(x0, x1 + 1):
+                if labels[r, c] == lab:
+                    cnt += 1
+        if cnt == 0:
+            cy_out[idx] = np.nan
+            cx_out[idx] = np.nan
+            continue
+        yy = np.empty(cnt, np.float64)
+        xx = np.empty(cnt, np.float64)
+        pos = np.empty(cnt, np.float64)
+        k = 0
+        pos_sum = 0.0
+        sy = sx = 0.0
+        for r in range(y0, y1 + 1):
+            for c in range(x0, x1 + 1):
+                if labels[r, c] == lab:
+                    yy[k] = float(r)
+                    xx[k] = float(c)
+                    v = float(image[r, c])
+                    if not np.isfinite(v) or v < 0.0:
+                        v = 0.0
+                    pos[k] = v
+                    pos_sum += v
+                    sy += r
+                    sx += c
+                    k += 1
+        if pos_sum <= 0.0:
+            cy_out[idx] = sy / cnt
+            cx_out[idx] = sx / cnt
+            continue
+        cy = cx = 0.0
+        for it in range(4):
+            total = wy = wx = 0.0
+            if it == 0:
+                for i in range(cnt):
+                    w = pos[i]
+                    total += w
+                    wy += w * yy[i]
+                    wx += w * xx[i]
+            else:
+                for i in range(cnt):
+                    dy_i = yy[i] - cy
+                    dx_i = xx[i] - cx
+                    w = pos[i] * np.exp(-0.125 * (dy_i * dy_i + dx_i * dx_i))
+                    total += w
+                    wy += w * yy[i]
+                    wx += w * xx[i]
+            if total > 0.0:
+                cy = wy / total
+                cx = wx / total
+        cy_out[idx] = cy
+        cx_out[idx] = cx
+    return cy_out, cx_out
+
+
+def footprint_centres(labels, image, ids=None):
+    """Gaussian-windowed centroids ``(row, col)`` of footprints ``ids`` (1..n)."""
+    n_max = int(labels.max()) if labels.size else 0
+    if ids is None:
+        ids = np.arange(1, n_max + 1, dtype=np.int64)
+    else:
+        ids = np.asarray(ids, dtype=np.int64)
+    if ids.size == 0 or n_max <= 0:
+        return np.empty((0, 2), dtype=np.float64)
+    box, _ = _boxes(labels, n_max)
+    cy, cx = _windowed_centres(labels, np.ascontiguousarray(image, dtype=np.float64), box, ids)
+    return np.column_stack([cy, cx])
+
+
+def _filter_by_rise(labels, under, status, filt, noise, light, rise_nsigma, ring):
+    """Drop post-choose detections whose windowed centroid rise falls below ``rise_nsigma``."""
+    if rise_nsigma is None or len(under) == 0:
+        return labels, under, status
+    ny, nx = filt.shape
+    cen = footprint_centres(labels, np.maximum(light, 0.0))
+    ok = np.isfinite(cen[:, 0]) & np.isfinite(cen[:, 1])
+    iy = np.clip(np.rint(np.where(ok, cen[:, 0], 0.0)).astype(np.int64), 0, ny - 1)
+    ix = np.clip(np.rint(np.where(ok, cen[:, 1], 0.0)).astype(np.int64), 0, nx - 1)
+    keep = ok & (rise(filt, noise, iy, ix, ring[0], ring[1]) >= rise_nsigma)
+    if keep.all():
+        return labels, under, status
+    number = np.full(len(under) + 2, NO_ROW, labels.dtype)
+    number[0] = 0
+    number[1:-1][keep] = np.arange(1, int(keep.sum()) + 1, dtype=labels.dtype)
+    return number[labels], under[keep], (None if status is None else status[keep])
+
+
+@njit(cache=True)
+def _under(filt, noise, labels, peaks, host, dy, dx):
     """Light that each object connected to a brighter one stands on, 0 for the
     others.
 
-    ``most``, for the choice of objects: the median of the filtered image in a
-    ring about its peak, or, if larger, the light opposite that brighter one's
-    centre, whose spikes and rings are alike on both sides. ``level``, for its
-    footprint and photometry: the ring's lower quartile, since a close
-    companion fills part of the ring."""
+    ``most``, for the choice of objects: the median of opposite-pair averages
+    in a ring about its peak (excluding masked pixels where ``noise <= 0``),
+    or, if larger, the light opposite that brighter one's centre, whose spikes
+    and rings are alike on both sides. ``level``, for its footprint and
+    photometry: the ring's lower quartile, since a close companion fills part
+    of the ring."""
     ny, nx = filt.shape
+    n_pairs = len(dy)
     most = np.zeros(len(peaks))
     level = np.zeros(len(peaks))
-    ring = np.empty((2 * RING[1] + 1) ** 2)
+    pairs = np.empty(max(n_pairs, 1))
+    single = np.empty((2 * RING[1] + 1) ** 2)
     for k in range(len(peaks)):
         if host[k] == k or host[k] < 0:
             continue
         y0, x0 = peaks[k]
-        n = 0
-        for y in range(max(y0 - RING[1], 0), min(y0 + RING[1] + 1, ny)):
-            for x in range(max(x0 - RING[1], 0), min(x0 + RING[1] + 1, nx)):
-                if RING[0] ** 2 <= (y - y0) ** 2 + (x - x0) ** 2 <= RING[1] ** 2:
-                    ring[n] = filt[y, x]
-                    n += 1
-        most[k] = np.median(ring[:n])
-        level[k] = np.percentile(ring[:n], 25)
+        m = 0
+        for p in range(n_pairs):
+            yp = y0 + dy[p]
+            xp = x0 + dx[p]
+            ym = y0 - dy[p]
+            xm = x0 - dx[p]
+            if 0 <= yp < ny and 0 <= xp < nx and 0 <= ym < ny and 0 <= xm < nx:
+                np_ = noise[yp, xp]
+                nm_ = noise[ym, xm]
+                if np_ > 0 and nm_ > 0 and np.isfinite(np_) and np.isfinite(nm_):
+                    vp = filt[yp, xp]
+                    vm = filt[ym, xm]
+                    if np.isfinite(vp) and np.isfinite(vm):
+                        pairs[m] = 0.5 * (vp + vm)
+                        m += 1
+        if m > 0:
+            most[k] = np.median(pairs[:m])
+            level[k] = np.percentile(pairs[:m], 25)
+        else:
+            # Fallback near a wide mask where no opposite pair is valid on both sides.
+            n = 0
+            for y in range(max(y0 - RING[1], 0), min(y0 + RING[1] + 1, ny)):
+                for x in range(max(x0 - RING[1], 0), min(x0 + RING[1] + 1, nx)):
+                    if RING[0] ** 2 <= (y - y0) ** 2 + (x - x0) ** 2 <= RING[1] ** 2:
+                        sig = noise[y, x]
+                        if sig > 0 and np.isfinite(sig) and np.isfinite(filt[y, x]):
+                            single[n] = filt[y, x]
+                            n += 1
+            if n > 0:
+                most[k] = np.median(single[:n])
+                level[k] = np.percentile(single[:n], 25)
         y, x = 2 * peaks[host[k]] - peaks[k]
-        if 0 <= y < ny and 0 <= x < nx and labels[y, x] > 0:
+        if (
+            0 <= y < ny
+            and 0 <= x < nx
+            and labels[y, x] > 0
+            and noise[y, x] > 0
+            and np.isfinite(noise[y, x])
+        ):
             most[k] = max(most[k], filt[y, x])
     return most, np.maximum(level, 0)
 
@@ -493,9 +751,24 @@ def _trim(labels, filt, threshold, level):
             labels.flat[i] = NO_ROW
 
 
-def detect(filt, noise, nsigma, **rule):
+def detect(filt, noise, nsigma, *, rise_nsigma=None, rise_ring=RING, **rule):
     """Objects of a filtered image: :func:`segment`, less those whose peak is
     below threshold without the light of brighter objects that they stand on.
+
+    Parameters
+    ----------
+    filt : numpy.ndarray
+        Filtered image, sky subtracted.
+    noise : numpy.ndarray
+        Its noise at each pixel; 0 or infinite where there are no data.
+    nsigma : float
+        Threshold, in units of ``noise``.
+    rise_nsigma : float, optional
+        If set, require every detection's windowed centroid to stand at least
+        ``rise_nsigma`` sigma above the mask-aware opposite-pair ring median
+        (:func:`rise`).
+    rise_ring : tuple of (float, float), optional
+        Inner and outer annulus radii [pixels] for :func:`rise` (default ``RING``).
 
     Returns
     -------
@@ -510,14 +783,34 @@ def detect(filt, noise, nsigma, **rule):
     labels, peaks, host = segment(filt, noise, nsigma, **rule)
     at = tuple(peaks.T)
     height, threshold = filt[at].astype(float), nsigma * noise[at].astype(float)
-    most, level = _under(filt, labels, peaks, host)
+    dy, dx = _half_ring_offsets(RING[0], RING[1])
+    most, level = _under(filt, noise, labels, peaks, host, dy, dx)
     light = np.maximum(wings(labels, peaks, height, threshold), most)
     keep = height - light > threshold
     number = np.zeros(len(peaks) + 1, labels.dtype)
     number[1:][keep] = np.arange(1, keep.sum() + 1)
     labels = number[labels]
-    _trim(labels, filt, noise * np.float32(nsigma), level[keep])
-    return labels, peaks[keep], level[keep]
+    peaks = peaks[keep]
+    level = level[keep]
+    _trim(labels, filt, noise * np.float32(nsigma), level)
+    if rise_nsigma is not None and len(peaks) > 0:
+        ny, nx = filt.shape
+        cen = footprint_centres(labels, filt)
+        bad_c = ~np.isfinite(cen[:, 0]) | ~np.isfinite(cen[:, 1])
+        if bad_c.any():
+            cen[bad_c] = peaks[bad_c]
+        iy = np.clip(np.rint(cen[:, 0]).astype(np.int64), 0, ny - 1)
+        ix = np.clip(np.rint(cen[:, 1]).astype(np.int64), 0, nx - 1)
+        r_sig = rise(filt, noise, iy, ix, rise_ring[0], rise_ring[1])
+        keep_r = r_sig >= rise_nsigma
+        if not keep_r.all():
+            remap = np.zeros(len(peaks) + 2, labels.dtype)
+            remap[-1] = NO_ROW
+            remap[1:-1][keep_r] = np.arange(1, int(keep_r.sum()) + 1, dtype=labels.dtype)
+            labels = remap[labels]
+            peaks = peaks[keep_r]
+            level = level[keep_r]
+    return labels, peaks, level
 
 
 # --------------------------------------------------------------------------- #

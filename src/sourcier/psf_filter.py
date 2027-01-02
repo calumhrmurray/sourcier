@@ -245,34 +245,50 @@ def _extract_padded_cell(src, r0, r1, c0, c1, h, fy, fx):
     return buf
 
 
-def psf_filtered(img, weight, grid, size=15):
-    """The tile cross-correlated with the local coadd PSF.
+def psf_filtered(img, weight, grid, size=15, *, return_noise=False):
+    """Optimal inverse-variance cross-correlation of a tile with its local PSF.
 
     The coadd PSF at each grid point (``coadd_psf_grid``; points no exposure
-    covers take the tile mean) is cut to ``size`` and normalised; the output
-    at a pixel is the bilinear blend, over the four nearest grid points, of
-    the image cross-correlated with their PSFs, which is the image
-    cross-correlated with the bilinearly interpolated PSF. Zero-weight pixels
-    enter as 0. Each cell between grid points takes one forward FFT.
+    covers take the tile mean) is cut to ``size`` and normalised; the local
+    kernel ``K_p`` at each pixel is the bilinear blend over its four nearest
+    grid points. Valid pixels enter with inverse-variance weight ``w = weight``
+    and masked pixels (``weight <= 0`` or non-finite) enter with weight ``0``.
+
+    The filtered value ``((w * I) * K_p) / (w * K_p)`` and exact pixel-level
+    filtered noise ``sqrt(w * K_p^2) / (w * K_p)`` yield the optimal
+    matched-filter signal-to-noise ``((w * I) * K_p) / sqrt(w * K_p^2)`` right
+    up to mask edges, chip gaps, and weight steps. Where more than half of the
+    kernel's unweighted support lies on masked pixels, both output and noise
+    are scaled by ``share / 0.5`` so significance is preserved while no peak
+    forms inside a mask.
 
     Parameters
     ----------
     img, weight : numpy.ndarray
-        Tile image and weight, ``(ny, nx)``
+        Tile image and inverse-variance weight, ``(ny, nx)``
     grid : dict
         Output of :func:`coadd_psf_grid` on a regular lattice
     size : int
         Kernel side, odd
+    return_noise : bool, optional
+        If ``True``, return ``(filtered, noise)`` where ``noise`` is the exact
+        pixel-level filtered noise assuming ``weight = 1 / var`` (default
+        ``False``).
 
     Returns
     -------
-    numpy.ndarray
-        float32 image, ``(ny, nx)``
+    numpy.ndarray or tuple of (numpy.ndarray, numpy.ndarray)
+        float32 filtered image (and float32 noise map if ``return_noise=True``),
+        each ``(ny, nx)``.
     """
     ny, nx = img.shape
     xs, ys = np.unique(grid["x"]), np.unique(grid["y"])
     psf = np.asarray(grid["psf"], dtype=np.float32).copy()
     ok = grid["n_exp"] > 0
+    if not np.any(ok):
+        raise ValueError("no accepted PSF model covers the tile")
+    if size % 2 == 0 or size <= 0 or size > psf.shape[1]:
+        raise ValueError(f"size must be positive, odd, and <= {psf.shape[1]}; got {size}")
     psf[~ok] = np.nanmean(psf[ok], axis=0)
     c, h = psf.shape[1] // 2, size // 2
     ker = psf[:, c - h:c + h + 1, c - h:c + h + 1]
@@ -283,10 +299,25 @@ def psf_filtered(img, weight, grid, size=15):
     )
     wx = _hat(xs, nx).astype(np.float32)
     wy = _hat(ys, ny).astype(np.float32)
-    src = np.where((weight > 0) & np.isfinite(img), img, 0).astype(np.float32)
+
+    good = np.isfinite(img) & np.isfinite(weight) & (weight > 0)
+    if not np.any(good):
+        zeros = np.zeros((ny, nx), dtype=np.float32)
+        return (zeros, zeros.copy()) if return_noise else zeros
+
+    # Scale weights to O(1) in float32; w_ref cancels in filtered and scales noise exactly.
+    g_sub = good[::4, ::4]
+    w_ref = float(
+        np.median(weight[::4, ::4][g_sub]) if np.any(g_sub) else np.median(weight[good])
+    )
+    inv_wref = np.float32(1.0 / w_ref)
+    w = np.where(good, weight * inv_wref, np.float32(0.0)).astype(np.float32)
+    src = (np.where(good, img, np.float32(0.0)).astype(np.float32)) * w
 
     # The kernels' transforms, one per shape of cell.
     ker_fft = {}
+    ker2_fft = {} if return_noise else None
+    ker_flip2 = ker_flip * ker_flip if return_noise else None
     cells = []
     for r0, r1, j_nodes in _cell_spans(ys, ny):
         fy = next_fast_len((r1 - r0) + 2 * h + size - 1, real=True)
@@ -294,34 +325,122 @@ def psf_filtered(img, weight, grid, size=15):
             fx = next_fast_len((c1 - c0) + 2 * h + size - 1, real=True)
             if (fy, fx) not in ker_fft:
                 ker_fft[fy, fx] = rfft2(ker_flip, s=(fy, fx), axes=(-2, -1))
+                if return_noise:
+                    ker2_fft[fy, fx] = rfft2(ker_flip2, s=(fy, fx), axes=(-2, -1))
             cells.append((r0, r1, j_nodes, c0, c1, i_nodes, fy, fx))
 
     out = np.empty((ny, nx), dtype=np.float32)
+    noise_out = np.empty((ny, nx), dtype=np.float32) if return_noise else None
 
     def fill(cell):
         r0, r1, j_nodes, c0, c1, i_nodes, fy, fx = cell
         rh, cw = r1 - r0, c1 - c0
+        nodes = [(j, i) for j in j_nodes for i in i_nodes]
+        alphas = [
+            wy[j, r0:r1][:, None] * wx[i, c0:c1][None, :]
+            for j, i in nodes
+        ]
+        kfft_cell = ker_fft[fy, fx]
         f_src = rfft2(_extract_padded_cell(src, r0, r1, c0, c1, h, fy, fx))
-        acc = np.zeros((rh, cw), dtype=np.float32)
-        for j in j_nodes:
-            for i in i_nodes:
-                conv = irfft2(f_src * ker_fft[fy, fx][j, i], s=(fy, fx))
-                acc += (
-                    conv[2 * h:2 * h + rh, 2 * h:2 * h + cw]
-                    * wy[j, r0:r1][:, None]
-                    * wx[i, c0:c1][None, :]
+        num = np.zeros((rh, cw), dtype=np.float32)
+        for (j, i), alpha in zip(nodes, alphas):
+            conv = irfft2(f_src * kfft_cell[j, i], s=(fy, fx))
+            num += conv[2 * h:2 * h + rh, 2 * h:2 * h + cw] * alpha
+
+        interior = (r0 - h >= 0) and (r1 + h <= ny) and (c0 - h >= 0) and (c1 + h <= nx)
+        uniform = False
+        if interior:
+            w_sub = w[r0 - h:r1 + h, c0 - h:c1 + h]
+            w_min = float(w_sub.min())
+            w_max = float(w_sub.max())
+            if w_min > 0.0 and (w_max - w_min) <= 1e-6 * w_max:
+                uniform = True
+
+        if uniform:
+            w_c = np.float32(w_max)
+            out[r0:r1, c0:c1] = num / w_c
+            if return_noise:
+                v_sum = np.zeros((rh, cw), dtype=np.float32)
+                m_nodes = len(nodes)
+                for a in range(m_nodes):
+                    ka = ker_flip[nodes[a][0], nodes[a][1]]
+                    dot_aa = np.float32(float(np.sum(ka * ka)) * w_max)
+                    v_sum += (alphas[a] * alphas[a]) * dot_aa
+                    for b in range(a + 1, m_nodes):
+                        kb = ker_flip[nodes[b][0], nodes[b][1]]
+                        dot_ab = np.float32(2.0 * float(np.sum(ka * kb)) * w_max)
+                        v_sum += (alphas[a] * alphas[b]) * dot_ab
+                noise_out[r0:r1, c0:c1] = (
+                    np.sqrt(np.maximum(v_sum, np.float32(0.0)) * inv_wref) / w_c
                 )
-        out[r0:r1, c0:c1] = acc
+            return
+
+        # Varying weight, masked pixels, or image border: exact FFT normalization.
+        f_w = rfft2(_extract_padded_cell(w, r0, r1, c0, c1, h, fy, fx))
+        w_sum = np.zeros((rh, cw), dtype=np.float32)
+        for (j, i), alpha in zip(nodes, alphas):
+            conv = irfft2(f_w * kfft_cell[j, i], s=(fy, fx))
+            w_sum += conv[2 * h:2 * h + rh, 2 * h:2 * h + cw] * alpha
+
+        has_mask = (not interior) or (not bool(good[r0 - h:r1 + h, c0 - h:c1 + h].all()))
+        if has_mask:
+            f_g = rfft2(_extract_padded_cell(good, r0, r1, c0, c1, h, fy, fx))
+            share = np.zeros((rh, cw), dtype=np.float32)
+            for (j, i), alpha in zip(nodes, alphas):
+                conv = irfft2(f_g * kfft_cell[j, i], s=(fy, fx))
+                share += conv[2 * h:2 * h + rh, 2 * h:2 * h + cw] * alpha
+            scale_mask = np.where(
+                good[r0:r1, c0:c1],
+                np.float32(1.0),
+                np.minimum(np.float32(1.0), share / np.float32(0.5)),
+            )
+        else:
+            share = np.float32(1.0)
+            scale_mask = np.float32(1.0)
+
+        if return_noise:
+            k2fft_cell = ker2_fft[fy, fx]
+            v_sum = np.zeros((rh, cw), dtype=np.float32)
+            m_nodes = len(nodes)
+            for a in range(m_nodes):
+                ja, ia = nodes[a]
+                ka = ker_flip[ja, ia]
+                conv_aa = irfft2(f_w * k2fft_cell[ja, ia], s=(fy, fx))[
+                    2 * h:2 * h + rh, 2 * h:2 * h + cw
+                ]
+                v_sum += (alphas[a] * alphas[a]) * conv_aa
+                for b in range(a + 1, m_nodes):
+                    jb, ib = nodes[b]
+                    kb = ker_flip[jb, ib]
+                    if np.max(np.abs(ka - kb)) <= 1e-6:
+                        conv_ab = conv_aa
+                    else:
+                        f_ab = rfft2(ka * kb, s=(fy, fx))
+                        conv_ab = irfft2(f_w * f_ab, s=(fy, fx))[
+                            2 * h:2 * h + rh, 2 * h:2 * h + cw
+                        ]
+                    v_sum += (np.float32(2.0) * alphas[a] * alphas[b]) * conv_ab
+            v_sum = np.maximum(v_sum, np.float32(0.0))
+            some = (share > 1e-3) & (w_sum > 0) & (v_sum > 0)
+            safe_w = np.where(some, w_sum, np.float32(1.0))
+            out[r0:r1, c0:c1] = np.where(some, (num / safe_w) * scale_mask, np.float32(0.0))
+            noise_out[r0:r1, c0:c1] = np.where(
+                some,
+                (np.sqrt(v_sum * inv_wref) / safe_w) * scale_mask,
+                np.float32(0.0),
+            )
+        else:
+            some = (share > 1e-3) & (w_sum > 0)
+            safe_w = np.where(some, w_sum, np.float32(1.0))
+            out[r0:r1, c0:c1] = np.where(some, (num / safe_w) * scale_mask, np.float32(0.0))
 
     with ThreadPoolExecutor(claimed()) as pool:
         list(pool.map(fill, cells))
-    return out
+    return (out, noise_out) if return_noise else out
 
 
-def tile_filtered(image, weight, wcs, ccds, **gates):
+def tile_filtered(image, weight, wcs, ccds, *, return_noise=False, **gates):
     """A tile's PSF-filtered image and mean PSF.
-
-    @sc [decision:detection.detection_kernel]
 
     Parameters
     ----------
@@ -331,6 +450,8 @@ def tile_filtered(image, weight, wcs, ccds, **gates):
         Its WCS
     ccds : list of dict
         The exposures' CCDs (each with ``exp``, ``ccd``, ``wcs``, ``shape``, ``psf_path``)
+    return_noise : bool, optional
+        If ``True``, return ``(filtered, noise, mean)``.
     gates
         ``star_thresh`` and ``chi2_thresh`` of :func:`coadd_psf_grid`
 
@@ -338,6 +459,8 @@ def tile_filtered(image, weight, wcs, ccds, **gates):
     -------
     filtered : numpy.ndarray
         The tile cross-correlated with its local coadd PSF
+    noise : numpy.ndarray
+        Only returned when ``return_noise=True``.
     mean : numpy.ndarray
         The tile's mean PSF
     """
@@ -347,7 +470,10 @@ def tile_filtered(image, weight, wcs, ccds, **gates):
         raise ValueError("no accepted PSF model covers the tile")
     mean = grid["psf"][covered].mean(axis=0)
     mean /= mean.sum()
-    return psf_filtered(image, weight, grid), mean
+    res = psf_filtered(image, weight, grid, return_noise=return_noise)
+    if return_noise:
+        return res[0], res[1], mean
+    return res, mean
 
 
 def _ccd_bounds(c, ccd_size):

@@ -7,6 +7,7 @@ from numba import njit
 
 from . import choice
 from . import core as detection
+from . import psf_filter
 
 # VIGNET where a pixel has no data or belongs to another object.
 MASKED = -1e30
@@ -68,13 +69,12 @@ def magnitudes(flux, error, zero_point):
 
 def _detect_image(
     image, weight, header, kernel, *, nsigma, minarea, mesh, mesh_filter,
-    filtered=None, filtered_nsigma=None, flags=None, stamp=0, zero_point=30.0,
-    faint_nsigma=None,
+    filtered=None, filtered_noise=None, filtered_nsigma=None,
+    psf_grid=None, psf_size=15, depth=detection.DEPTH, min_contrast=0.0,
+    rise_nsigma=None, rise_ring=None,
+    flags=None, stamp=0, zero_point=30.0, faint_nsigma=None,
 ):
     """Objects of an image.
-
-    @sc [decision:detection.tile_detection]
-    @sc [decision:detection.saturation_level]
 
     Parameters
     ----------
@@ -93,8 +93,31 @@ def _detect_image(
     filtered : numpy.ndarray, optional
         The image filtered by its PSF, which decides which objects are kept or
         added (:func:`~sourcier.choice.choose`).
-    filtered_nsigma : float
-        Its threshold, in sigma of its own noise there.
+    filtered_noise : numpy.ndarray, optional
+        Exact pixel-level noise of ``filtered`` (for example from
+        :func:`~sourcier.psf_filter.psf_filtered` with ``return_noise=True``).
+        When omitted, estimated from meshes scaled by ``sqrt(var)``.
+    filtered_nsigma : float, optional
+        Threshold of ``filtered`` (or ``psf_grid``), in sigma of its noise.
+    psf_grid : dict, optional
+        Spatially varying PSF grid from :func:`~sourcier.psf_filter.coadd_psf_grid`.
+        When provided, builds ``filtered`` and its exact pixel-level noise on
+        the sky-subtracted image with calibrated inverse-variance weights.
+    psf_size : int, optional
+        Odd PSF kernel side [pixels] used with ``psf_grid`` (default 15).
+    depth : float, optional
+        Saddle persistence depth in sigma for deblending (default
+        :data:`~sourcier.core.DEPTH`).
+    min_contrast : float, optional
+        Minimum fractional prominence ``(peak - saddle) / saddle`` required to
+        keep a blended peak split (default 0.0).
+    rise_nsigma : float, optional
+        If set, require every kept detection's windowed centroid to stand at
+        least ``rise_nsigma`` sigma above the mask-aware opposite-pair ring
+        median (:func:`~sourcier.core.rise`).
+    rise_ring : tuple of (float, float), optional
+        Inner and outer ring radii [pixels] for ``rise_nsigma`` (default
+        :data:`~sourcier.core.RING`).
     flags : numpy.ndarray, optional
         Flag image, OR'ed over each footprint as ``IMAFLAGS_ISO``.
     stamp : int, optional
@@ -109,25 +132,44 @@ def _detect_image(
         Footprints (``NUMBER``, 0 for sky, -1 for one without a row), sky
         level and noise per pixel.
     """
+    ring = detection.RING if rise_ring is None else rise_ring
     image = image.astype(np.float32, copy=False)
     weight = weight.astype(np.float32, copy=False)
     level, noise, scale = detection.sky(image, weight, mesh, mesh_filter)
     image = image - level
     good = (weight > 0) & np.isfinite(image)
-    var = np.where(good, np.float32(scale) / np.where(good, weight, 1), np.inf)
+    var = np.where(good, np.float32(scale) / np.where(good, weight, np.float32(1.0)), np.float32(np.inf))
     filt, filt_noise = detection.smooth(image, var, kernel)
-    labels, _, under = detection.detect(filt, filt_noise, nsigma, minarea=minarea)
+    two_filter = (psf_grid is not None) or (filtered is not None)
+    labels, _, under = detection.detect(
+        filt, filt_noise, nsigma, depth=depth, minarea=minarea,
+        min_contrast=min_contrast,
+        rise_nsigma=None if two_filter else rise_nsigma,
+        rise_ring=ring,
+    )
     status = None
-    if filtered is not None:
-        filtered = filtered.astype(np.float32)
-        level_f, noise_f, _ = detection.sky(filtered, weight, mesh, mesh_filter)
-        filtered = filtered - level_f
-        # The filter follows the PSF, so the noise it leaves changes over the
-        # tile: measured in each mesh, with the weight's steps inside it.
-        with np.errstate(divide="ignore", invalid="ignore"):  # no data
-            noise_f = noise_f / noise * np.sqrt(var)
+    if two_filter:
+        if psf_grid is not None:
+            ivar = np.where(good, np.float32(1.0) / np.where(good, var, np.float32(1.0)), np.float32(0.0))
+            filtered, noise_f = psf_filter.psf_filtered(
+                image, ivar, psf_grid, size=psf_size, return_noise=True
+            )
+        else:
+            filtered = filtered.astype(np.float32, copy=False)
+            if filtered_noise is not None:
+                level_f, _, _ = detection.sky(filtered, weight, mesh, mesh_filter)
+                filtered = filtered - level_f
+                noise_f = filtered_noise.astype(np.float32, copy=False)
+            else:
+                level_f, noise_f, _ = detection.sky(filtered, weight, mesh, mesh_filter)
+                filtered = filtered - level_f
+                with np.errstate(divide="ignore", invalid="ignore"):  # no data
+                    noise_f = noise_f / noise * np.sqrt(var)
         found, _, _ = detection.detect(filtered, noise_f, filtered_nsigma, minarea=minarea)
         labels, under, status = choice.choose(labels, under, found > 0, filtered)
+        labels, under, status = detection._filter_by_rise(
+            labels, under, status, filtered, noise_f, image, rise_nsigma, ring
+        )
     faint_xy = None
     if faint_nsigma is not None:
         lab_faint, _, _ = detection.detect(
@@ -172,18 +214,19 @@ def _detect_image(
 
 def detect_image(
     image, weight, header, kernel, *, nsigma, minarea, mesh, mesh_filter,
-    filtered=None, filtered_nsigma=None, flags=None, stamp=0, zero_point=30.0,
+    filtered=None, filtered_noise=None, filtered_nsigma=None,
+    psf_grid=None, psf_size=15, depth=detection.DEPTH, min_contrast=0.0,
+    rise_nsigma=None, rise_ring=None,
+    flags=None, stamp=0, zero_point=30.0,
 ):
-    """Objects of an image.
-
-    @sc [decision:detection.tile_detection]
-    @sc [decision:detection.saturation_level]
-    """
+    """Objects of an image."""
     cat, labels, level, noise, _ = _detect_image(
         image, weight, header, kernel, nsigma=nsigma, minarea=minarea,
         mesh=mesh, mesh_filter=mesh_filter, filtered=filtered,
-        filtered_nsigma=filtered_nsigma, flags=flags, stamp=stamp,
-        zero_point=zero_point,
+        filtered_noise=filtered_noise, filtered_nsigma=filtered_nsigma,
+        psf_grid=psf_grid, psf_size=psf_size, depth=depth,
+        min_contrast=min_contrast, rise_nsigma=rise_nsigma,
+        rise_ring=rise_ring, flags=flags, stamp=stamp, zero_point=zero_point,
     )
     return cat, labels, level, noise
 

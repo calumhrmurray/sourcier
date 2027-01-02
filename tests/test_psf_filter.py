@@ -96,7 +96,7 @@ def test_psf_filtered_uniform_matches_correlate_and_tracks_local_psf():
     ys = (np.arange(4) + 0.5) * ny / 4
     X, Y = [a.ravel() for a in np.meshgrid(xs, ys)]
 
-    # 1. Uniform PSF grid matches scipy.ndimage.correlate to float32 precision
+    # 1. Uniform PSF grid matches inverse-variance normalized cross-correlation
     ker25 = _gauss_stamp(25, sigma=1.9, g1=0.07, g2=-0.04)
     grid_u = dict(
         x=X,
@@ -111,8 +111,10 @@ def test_psf_filtered_uniform_matches_correlate_and_tracks_local_psf():
     assert det.dtype == np.float32
     ker15 = ker25[5:20, 5:20]
     ker15 = ker15 / ker15.sum()
-    ref = ndimage.correlate(img, ker15, mode="constant", cval=0.0)
-    np.testing.assert_allclose(det, ref, atol=1e-5)
+    ref_num = ndimage.correlate(img, ker15, mode="constant", cval=0.0)
+    ref_den = ndimage.correlate(wt, ker15, mode="constant", cval=0.0)
+    np.testing.assert_allclose(det, ref_num / ref_den, atol=1e-5)
+    np.testing.assert_allclose(det[7:-7, 7:-7], ref_num[7:-7, 7:-7], atol=1e-5)
 
     # 2. Zero-weight pixel is masked before cross-correlation
     img_bad = img.copy()
