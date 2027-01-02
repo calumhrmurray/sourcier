@@ -25,11 +25,13 @@ Measurements follow SExtractor's definitions (Bertin & Arnouts 1996), so that
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
-from numba import get_num_threads, njit, prange
-from scipy.interpolate import CubicSpline
+from numba import get_num_threads, prange
+from scipy.interpolate import CubicSpline, PchipInterpolator
 from scipy.ndimage import median_filter
 from scipy.signal import oaconvolve
 from scipy.spatial import cKDTree
+
+from ._runtime import njit
 
 # How far a peak must stand above its saddle to be an object, in sigma of the
 # filtered noise.
@@ -55,35 +57,45 @@ def _mode(values):
     clipped distribution is still skewed."""
     v = np.sort(values)
     n = v.size
-    s1 = np.zeros(n + 1)
-    s2 = np.zeros(n + 1)
-    zero = v[n // 2]
+    if n == 0:
+        return np.nan, np.nan
+    if n == 1:
+        return float(v[0]), 0.0
+    # Compute mean and std directly over v[lo:hi] for numerical stability with outliers.
+    s = 0.0
     for i in range(n):
-        d = v[i] - zero
-        s1[i + 1] = s1[i] + d
-        s2[i + 1] = s2[i] + d * d
-    lo, hi = 0, n
-    # A first cut at 2 sigma about the mean takes the brightest objects out.
-    mean = s1[n] / n
-    sigma = np.sqrt(max(s2[n] / n - mean * mean, 0.0))
+        s += v[i]
+    mean = s / n
+    s2 = 0.0
+    for i in range(n):
+        d = v[i] - mean
+        s2 += d * d
+    sigma = np.sqrt(s2 / n)
     med = mean
     cut = 2.0
     for _ in range(100):
-        lo = np.searchsorted(v, zero + med - cut * sigma)
-        hi = np.searchsorted(v, zero + med + cut * sigma, side="right")
+        lo = np.searchsorted(v, med - cut * sigma)
+        hi = np.searchsorted(v, med + cut * sigma, side="right")
         m = hi - lo
         if m < 2:
             break
-        mean = (s1[hi] - s1[lo]) / m
+        s = 0.0
+        for i in range(lo, hi):
+            s += v[i]
+        mean = s / m
+        s2 = 0.0
+        for i in range(lo, hi):
+            d = v[i] - mean
+            s2 += d * d
         last = sigma
-        sigma = np.sqrt(max((s2[hi] - s2[lo]) / m - mean * mean, 0.0))
-        med = 0.5 * (v[lo + (m - 1) // 2] + v[lo + m // 2]) - zero
+        sigma = np.sqrt(s2 / m)
+        med = 0.5 * (v[lo + (m - 1) // 2] + v[lo + m // 2])
         if cut == 3.0 and abs(sigma - last) <= 1e-4 * last:
             break
         cut = 3.0
     if sigma > 0 and abs(mean - med) < 0.3 * sigma:
-        return zero + 2.5 * med - 1.5 * mean, sigma
-    return zero + med, sigma
+        return 2.5 * med - 1.5 * mean, sigma
+    return med, sigma
 
 
 @njit(cache=True, parallel=True)
@@ -103,7 +115,7 @@ def _meshes(image, weight, size):
         n = 0
         for r in range(a.shape[0]):
             for c in range(a.shape[1]):
-                if w[r, c] > 0 and np.isfinite(a[r, c]):
+                if w[r, c] > 0 and np.isfinite(w[r, c]) and np.isfinite(a[r, c]):
                     good[n] = a[r, c]
                     weights[n] = w[r, c]
                     n += 1
@@ -128,24 +140,39 @@ def _prepare_mesh(mesh, width):
     return median_filter(mesh, size=width, mode="nearest")
 
 
-def _eval_smooth_mesh(mesh, size, shape):
-    """Evaluate a prepared mesh (or None) on ``shape`` with natural cubic splines."""
+def _eval_smooth_mesh(mesh, size, shape, *, positive=False):
+    """Evaluate a prepared mesh (or None) on ``shape`` with natural cubic splines.
+
+    When ``positive=True`` (for noise maps), interpolates in log space if all
+    mesh values are positive (guaranteeing strictly positive output without
+    negative overshoot at sharp noise steps), falling back to edge-clamped
+    ``PchipInterpolator`` if any mesh is zero.
+    """
     if mesh is None:
         return np.zeros(shape, np.float32)
-    out = mesh
+    use_log = positive and bool(np.all(mesh > 0))
+    out = np.log(mesh.astype(np.float64)) if use_log else mesh
     for axis, n in enumerate(shape):
         nodes = (np.arange(mesh.shape[axis]) + 0.5) * size - 0.5
         if len(nodes) > 1:
-            out = CubicSpline(nodes, out, axis=axis, bc_type="natural")(np.arange(n))
+            if positive and not use_log:
+                x = np.clip(np.arange(n, dtype=float), nodes[0], nodes[-1])
+                out = PchipInterpolator(nodes, out, axis=axis)(x)
+            else:
+                out = CubicSpline(nodes, out, axis=axis, bc_type="natural")(np.arange(n))
         else:
             out = np.repeat(out, n, axis=axis)
+    if use_log:
+        out = np.exp(out)
     return out.astype(np.float32)
 
 
-def _smooth_map(mesh, size, shape, width):
+def _smooth_map(mesh, size, shape, width, *, positive=False):
     """A mesh's map: empty meshes take the mean of the nearest filled ones, a median filter of
     ``width`` meshes, natural cubic splines between the meshes' centres."""
-    return _eval_smooth_mesh(_prepare_mesh(mesh, width), size, shape)
+    return _eval_smooth_mesh(
+        _prepare_mesh(mesh, width), size, shape, positive=positive
+    )
 
 
 def sky(image, weight, size, width=3):
@@ -172,11 +199,19 @@ def sky(image, weight, size, width=3):
         ``scale / weight`` is the noise variance: the weight's missing factor.
     """
     level, noise, typical = _meshes(image, weight, size)
+    if np.isnan(noise).all():
+        good = (weight > 0) & np.isfinite(weight) & np.isfinite(image)
+        vals = image[good]
+        if vals.size > 1:
+            lvl, sig = _mode(vals.astype(np.float64))
+            level[:] = lvl
+            noise[:] = sig
+            typical[:] = float(np.median(weight[good]))
     ratio = noise ** 2 * typical
     ratio = ratio[np.isfinite(ratio) & (ratio > 0)]
     return (
         _smooth_map(level, size, image.shape, width),
-        _smooth_map(noise, size, image.shape, width),
+        _smooth_map(noise, size, image.shape, width, positive=True),
         float(np.median(ratio)) if ratio.size else 1.0,
     )
 
@@ -215,7 +250,15 @@ def smooth(image, var, kernel):
         Filtered image and its noise, float32; both 0 where the filter finds
         no data.
     """
-    kernel = np.asarray(kernel, np.float32) / np.sum(kernel, dtype=np.float32)
+    kernel = np.asarray(kernel, np.float32)
+    if kernel.ndim != 2 or kernel.shape[0] % 2 == 0 or kernel.shape[1] % 2 == 0:
+        raise ValueError(f"kernel must be 2D with odd sides, got shape {kernel.shape}")
+    total = float(np.sum(kernel, dtype=np.float64))
+    if not np.isfinite(kernel).all() or not np.isfinite(total) or total <= 0.0:
+        raise ValueError("kernel must be finite with positive sum")
+    kernel = kernel / np.float32(total)
+    if image.size == 0:
+        return np.zeros(image.shape, np.float32), np.zeros(image.shape, np.float32)
     half = kernel.shape[0] // 2
     filt = np.empty(image.shape, np.float32)
     noise = np.empty(image.shape, np.float32)
@@ -224,7 +267,7 @@ def smooth(image, var, kernel):
         """Rows ``top`` to ``top + STRIP``."""
         low = max(top - half, 0)
         rows, own = slice(low, top + STRIP + half), slice(top - low, top - low + STRIP)
-        good = np.isfinite(var[rows])
+        good = np.isfinite(var[rows]) & (var[rows] >= 0) & np.isfinite(image[rows])
 
         def blur(values, weights):
             values = np.where(good, values, 0).astype(np.float32)
@@ -270,50 +313,300 @@ def _flood(filt, noise, order, depth, minarea):
     n = 0
     near = np.empty(8, np.int32)
     light = np.empty(8, filt.dtype)
-    for p in order:
-        y, x = p // nx, p % nx
-        value = filt[y, x]
-        best, brightest, m = -1, -np.inf, 0
-        for dy in range(-1, 2):
-            for dx in range(-1, 2):
-                yy, xx = y + dy, x + dx
-                if (dy == 0 and dx == 0) or yy < 0 or xx < 0 or yy >= ny or xx >= nx:
-                    continue
-                lab = labels[yy, xx]
-                if lab == 0:
-                    continue
-                o = _find(obj, lab - 1)
-                near[m], light[m] = o, filt[yy, xx]
-                m += 1
-                if filt[yy, xx] > brightest:
-                    brightest, best = filt[yy, xx], o
-        if m == 0:
-            if n == cap:
-                cap *= 2
-                peak = np.append(peak, np.empty(cap // 2, np.int64))
-                obj = np.append(obj, np.empty(cap // 2, np.int32))
-                group = np.append(group, np.empty(cap // 2, np.int32))
-            peak[n], obj[n], group[n] = p, n, n
-            n += 1
-            labels[y, x] = n
-            continue
-        # Of the groups that meet here the one with the highest peak, and its
-        # brightest pixel's object.
-        top, j = _find(group, near[0]), 0
-        for k in range(1, m):
-            g = _find(group, near[k])
-            if g < top or (g == top and light[k] > light[j]):
-                top, j = g, k
-        host = near[j]
-        for k in range(m):
-            g = _find(group, near[k])
-            if g == top:
+    n_ord = len(order)
+    idx_pos = 0
+    while idx_pos < n_ord:
+        p0 = order[idx_pos]
+        value = filt.flat[p0]
+        end = idx_pos + 1
+        while end < n_ord and filt.flat[order[end]] == value:
+            end += 1
+
+        if end - idx_pos == 1:
+            p = p0
+            y, x = p // nx, p % nx
+            best = -1
+            brightest = -np.inf
+            best_peak = -np.inf
+            m = 0
+            for dy in range(-1, 2):
+                for dx in range(-1, 2):
+                    yy, xx = y + dy, x + dx
+                    if (dy == 0 and dx == 0) or yy < 0 or xx < 0 or yy >= ny or xx >= nx:
+                        continue
+                    lab = labels[yy, xx]
+                    if lab == 0:
+                        continue
+                    o = _find(obj, lab - 1)
+                    lv = filt[yy, xx]
+                    near[m], light[m] = o, lv
+                    m += 1
+                    op = filt.flat[peak[o]]
+                    if lv > brightest or (lv == brightest and op > best_peak):
+                        brightest, best_peak, best = lv, op, o
+            if m == 0:
+                if n == cap:
+                    cap *= 2
+                    peak = np.append(peak, np.empty(cap // 2, np.int64))
+                    obj = np.append(obj, np.empty(cap // 2, np.int32))
+                    group = np.append(group, np.empty(cap // 2, np.int32))
+                peak[n], obj[n], group[n] = p, n, n
+                n += 1
+                labels[y, x] = n
+                idx_pos = end
                 continue
-            high = filt.flat[peak[g]]
-            if high - value < depth * noise.flat[peak[g]]:
-                obj[g] = _find(obj, host)
-            group[g] = top
-        labels[y, x] = _find(obj, best) + 1
+            # Of the groups that meet here the one with the highest peak, and its
+            # brightest pixel's object.
+            top = _find(group, near[0])
+            top_peak = filt.flat[peak[top]]
+            j = 0
+            j_peak = filt.flat[peak[near[0]]]
+            for k in range(1, m):
+                g = _find(group, near[k])
+                gp = filt.flat[peak[g]]
+                op = filt.flat[peak[near[k]]]
+                if gp > top_peak or (gp == top_peak and g < top):
+                    top, top_peak, j, j_peak = g, gp, k, op
+                elif g == top and (
+                    light[k] > light[j] or (light[k] == light[j] and op > j_peak)
+                ):
+                    j, j_peak = k, op
+            host = near[j]
+            for k in range(m):
+                g = _find(group, near[k])
+                if g == top:
+                    continue
+                high = filt.flat[peak[g]]
+                if high - value < depth * noise.flat[peak[g]]:
+                    obj[g] = _find(obj, host)
+                group[g] = top
+            labels[y, x] = _find(obj, best) + 1
+            idx_pos = end
+            continue
+
+        # Tied level set: expand symmetrically by geodesic BFS waves from higher
+        # terrain, assign flat local maxima to their centroid-closest pixel, then
+        # merge groups across each connected component of reached plateau pixels.
+        m_lvl = end - idx_pos
+        for idx in range(idx_pos, end):
+            labels.flat[order[idx]] = -1
+
+        wave = np.empty(m_lvl, np.int64)
+        next_wave = np.empty(m_lvl, np.int64)
+        wave_lbl = np.empty(m_lvl, np.int32)
+        reached = np.empty(m_lvl, np.int64)
+        n_wave = 0
+        n_reached = 0
+
+        for idx in range(idx_pos, end):
+            p = order[idx]
+            y, x = p // nx, p % nx
+            has_nbr = False
+            for dy in range(-1, 2):
+                yy = y + dy
+                if yy < 0 or yy >= ny:
+                    continue
+                for dx in range(-1, 2):
+                    xx = x + dx
+                    if (dy == 0 and dx == 0) or xx < 0 or xx >= nx:
+                        continue
+                    if labels[yy, xx] > 0:
+                        has_nbr = True
+                        break
+                if has_nbr:
+                    break
+            if has_nbr:
+                labels[y, x] = -2
+                wave[n_wave] = p
+                n_wave += 1
+
+        while n_wave > 0:
+            for wi in range(n_wave):
+                p = wave[wi]
+                y, x = p // nx, p % nx
+                best = -1
+                brightest = -np.inf
+                best_peak = -np.inf
+                for dy in range(-1, 2):
+                    yy = y + dy
+                    if yy < 0 or yy >= ny:
+                        continue
+                    for dx in range(-1, 2):
+                        xx = x + dx
+                        if (dy == 0 and dx == 0) or xx < 0 or xx >= nx:
+                            continue
+                        lab = labels[yy, xx]
+                        if lab <= 0:
+                            continue
+                        o = _find(obj, lab - 1)
+                        lv = filt[yy, xx]
+                        op = filt.flat[peak[o]]
+                        if lv > brightest or (lv == brightest and op > best_peak):
+                            brightest, best_peak, best = lv, op, o
+                wave_lbl[wi] = best + 1
+            for wi in range(n_wave):
+                p = wave[wi]
+                labels.flat[p] = wave_lbl[wi]
+                reached[n_reached] = p
+                n_reached += 1
+            n_next = 0
+            for wi in range(n_wave):
+                p = wave[wi]
+                y, x = p // nx, p % nx
+                for dy in range(-1, 2):
+                    yy = y + dy
+                    if yy < 0 or yy >= ny:
+                        continue
+                    for dx in range(-1, 2):
+                        xx = x + dx
+                        if (dy == 0 and dx == 0) or xx < 0 or xx >= nx:
+                            continue
+                        if labels[yy, xx] == -1:
+                            labels[yy, xx] = -2
+                            next_wave[n_next] = yy * nx + xx
+                            n_next += 1
+            tmp = wave
+            wave = next_wave
+            next_wave = tmp
+            n_wave = n_next
+
+        # Unreached pixels at this level are flat local maxima (e.g. saturated cores).
+        if n_reached < m_lvl:
+            comp_q = np.empty(m_lvl - n_reached, np.int64)
+            for idx in range(idx_pos, end):
+                p_start = order[idx]
+                if labels.flat[p_start] != -1:
+                    continue
+                if n == cap:
+                    cap *= 2
+                    peak = np.append(peak, np.empty(cap // 2, np.int64))
+                    obj = np.append(obj, np.empty(cap // 2, np.int32))
+                    group = np.append(group, np.empty(cap // 2, np.int32))
+                new_lab = n + 1
+                labels.flat[p_start] = new_lab
+                comp_q[0] = p_start
+                head = 0
+                tail = 1
+                sy = 0.0
+                sx = 0.0
+                while head < tail:
+                    cp = comp_q[head]
+                    head += 1
+                    cy_i, cx_i = cp // nx, cp % nx
+                    sy += cy_i
+                    sx += cx_i
+                    for dy in range(-1, 2):
+                        yy = cy_i + dy
+                        if yy < 0 or yy >= ny:
+                            continue
+                        for dx in range(-1, 2):
+                            xx = cx_i + dx
+                            if (dy == 0 and dx == 0) or xx < 0 or xx >= nx:
+                                continue
+                            if labels[yy, xx] == -1:
+                                labels[yy, xx] = new_lab
+                                comp_q[tail] = yy * nx + xx
+                                tail += 1
+                cy_c = sy / tail
+                cx_c = sx / tail
+                best_p = comp_q[0]
+                best_d2 = np.inf
+                for ci in range(tail):
+                    cp = comp_q[ci]
+                    dy_c = (cp // nx) - cy_c
+                    dx_c = (cp % nx) - cx_c
+                    d2 = dy_c * dy_c + dx_c * dx_c
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best_p = cp
+                peak[n], obj[n], group[n] = best_p, n, n
+                n += 1
+
+        # Merge groups meeting across each connected component of reached pixels.
+        if n_reached > 0:
+            for ri in range(n_reached):
+                p = reached[ri]
+                labels.flat[p] = -labels.flat[p]
+            comp_q = np.empty(n_reached, np.int64)
+            seen_g = np.empty(16, np.int32)
+            for ri in range(n_reached):
+                p_start = reached[ri]
+                if labels.flat[p_start] >= 0:
+                    continue
+                labels.flat[p_start] = -labels.flat[p_start]
+                comp_q[0] = p_start
+                head = 0
+                tail = 1
+                n_seen = 0
+                top = -1
+                top_peak = -np.inf
+                host_obj = -1
+                host_val = -np.inf
+                host_peak = -np.inf
+                while head < tail:
+                    cp = comp_q[head]
+                    head += 1
+                    cy_i, cx_i = cp // nx, cp % nx
+                    for dy in range(-1, 2):
+                        yy = cy_i + dy
+                        if yy < 0 or yy >= ny:
+                            continue
+                        for dx in range(-1, 2):
+                            xx = cx_i + dx
+                            if xx < 0 or xx >= nx:
+                                continue
+                            raw = labels[yy, xx]
+                            if raw == 0:
+                                continue
+                            if raw < 0:
+                                labels[yy, xx] = -raw
+                                comp_q[tail] = yy * nx + xx
+                                tail += 1
+                                lab = -raw
+                            else:
+                                lab = raw
+                            o = _find(obj, lab - 1)
+                            g = _find(group, o)
+                            gp = filt.flat[peak[g]]
+                            found_g = False
+                            for si in range(n_seen):
+                                if seen_g[si] == g:
+                                    found_g = True
+                                    break
+                            if not found_g:
+                                if n_seen == len(seen_g):
+                                    seen_g = np.append(
+                                        seen_g, np.empty(len(seen_g), np.int32)
+                                    )
+                                seen_g[n_seen] = g
+                                n_seen += 1
+                            lv = filt[yy, xx]
+                            op = filt.flat[peak[o]]
+                            if top < 0 or gp > top_peak or (gp == top_peak and g < top):
+                                top = g
+                                top_peak = gp
+                                host_obj = o
+                                host_val = lv
+                                host_peak = op
+                            elif g == top and (
+                                lv > host_val or (lv == host_val and op > host_peak)
+                            ):
+                                host_obj = o
+                                host_val = lv
+                                host_peak = op
+                if n_seen > 1:
+                    host_root = _find(obj, host_obj)
+                    for si in range(n_seen):
+                        g = _find(group, seen_g[si])
+                        if g == top:
+                            continue
+                        high = filt.flat[peak[g]]
+                        if high - value < depth * noise.flat[peak[g]]:
+                            obj[g] = host_root
+                        group[g] = top
+
+        idx_pos = end
+
     area = np.zeros(n, np.int64)
     for p in order:
         o = _find(obj, labels.flat[p] - 1)
@@ -328,10 +621,21 @@ def _flood(filt, noise, order, depth, minarea):
     rank = np.argsort(peaks)
     for new, k in enumerate(rank):
         number[keep[k] + 1] = new + 1
-    # The brightest object of the connected group each belongs to, itself if so.
+    # The brightest kept object of the connected group each belongs to, itself if so.
+    grp_best_val = np.full(n, -np.inf)
+    grp_best_id = np.full(n, n, np.int32)
+    grp_host = np.full(n, -1, np.int64)
+    for new, k in enumerate(rank):
+        i = keep[k]
+        g = _find(group, i)
+        val = filt.flat[peak[i]]
+        if val > grp_best_val[g] or (val == grp_best_val[g] and i < grp_best_id[g]):
+            grp_best_val[g] = val
+            grp_best_id[g] = i
+            grp_host[g] = new
     host = np.empty(len(keep), np.int64)
     for new, k in enumerate(rank):
-        host[new] = number[_find(obj, _find(group, keep[k])) + 1] - 1
+        host[new] = grp_host[_find(group, keep[k])]
     for p in order:
         labels.flat[p] = number[labels.flat[p]]
     return labels, peaks[rank], host
@@ -358,12 +662,21 @@ def segment(filt, noise, nsigma, depth=DEPTH, minarea=MIN_AREA):
     host : numpy.ndarray
         Index of the brightest object connected to each, its own if that is it.
     """
+    filt = np.ascontiguousarray(filt)
+    if filt.dtype.kind != "f":
+        filt = filt.astype(np.float64)
     noise = np.where(np.isfinite(noise) & (noise > 0), noise, 0).astype(np.float32)
     above = np.flatnonzero((filt > nsigma * noise) & (noise > 0))
+    if above.size == 0:
+        return (
+            np.zeros(filt.shape, np.int32),
+            np.empty((0, 2), np.int64),
+            np.empty(0, np.int64),
+        )
     order = above[np.argsort(-filt.ravel()[above], kind="stable")]
-    labels, peaks, host = _flood(
-        np.ascontiguousarray(filt), noise, order, depth, minarea
-    )
+    labels, peaks, host = _flood(filt, noise, order, depth, minarea)
+    if peaks.size == 0:
+        return labels, np.empty((0, 2), np.int64), host
     return labels, np.column_stack(np.divmod(peaks, filt.shape[1])), host
 
 
@@ -374,34 +687,87 @@ def segment(filt, noise, nsigma, depth=DEPTH, minarea=MIN_AREA):
 @njit(cache=True)
 def _moments(labels, weight, n):
     """Of each footprint: the sum of ``weight``, and the centre ``(row, col)``
-    and second moments ``(yy, xx, xy)`` it gives."""
+    and second moments ``(yy, xx, xy)`` it gives.
+
+    Falls back to unweighted footprint moments when ``weight`` sums to zero or
+    gives degenerate second moments; empty labels return zero weight and unit
+    pixel variance ``1/12``.
+    """
     out = np.zeros((n, 6))
     first = np.full((n, 2), -1.0)
+    cnt = np.zeros(n, np.int64)
     ny, nx = labels.shape
     for y in range(ny):
         for x in range(nx):
             k = labels[y, x] - 1
-            if k < 0:
+            if k < 0 or k >= n:
+                continue
+            cnt[k] += 1
+            if first[k, 0] < 0:
+                first[k, 0], first[k, 1] = y, x
+            w = weight[y, x]
+            if not np.isfinite(w):
                 continue
             m = out[k]
-            if first[k, 0] < 0:
-                first[k] = (y, x)
             dy, dx = y - first[k, 0], x - first[k, 1]
-            w = weight[y, x]
             m[0] += w
             m[1] += w * dy
             m[2] += w * dx
             m[3] += w * dy * dy
             m[4] += w * dx * dx
             m[5] += w * dx * dy
+    need_unweighted = np.zeros(n, np.bool_)
+    any_unweighted = False
     for k in range(n):
         m = out[k]
-        m[1:] /= m[0]
-        # A pixel is a square, of variance 1/12.
-        m[3] += 1 / 12 - m[1] ** 2
-        m[4] += 1 / 12 - m[2] ** 2
-        m[5] -= m[1] * m[2]
-        m[1:3] += first[k]
+        if cnt[k] == 0:
+            m[0] = 0.0
+            m[1] = 0.0
+            m[2] = 0.0
+            m[3] = 1.0 / 12.0
+            m[4] = 1.0 / 12.0
+            m[5] = 0.0
+            continue
+        if m[0] > 0.0 and np.isfinite(m[0]):
+            my = m[1] / m[0]
+            mx = m[2] / m[0]
+            yy = m[3] / m[0] + 1.0 / 12.0 - my * my
+            xx = m[4] / m[0] + 1.0 / 12.0 - mx * mx
+            xy = m[5] / m[0] - my * mx
+            if yy > 0.0 and xx > 0.0 and yy * xx - xy * xy > 0.0:
+                m[1] = my + first[k, 0]
+                m[2] = mx + first[k, 1]
+                m[3] = yy
+                m[4] = xx
+                m[5] = xy
+                continue
+        need_unweighted[k] = True
+        any_unweighted = True
+        for j in range(6):
+            m[j] = 0.0
+    if any_unweighted:
+        for y in range(ny):
+            for x in range(nx):
+                k = labels[y, x] - 1
+                if k < 0 or k >= n or not need_unweighted[k]:
+                    continue
+                m = out[k]
+                dy, dx = y - first[k, 0], x - first[k, 1]
+                m[0] += 1.0
+                m[1] += dy
+                m[2] += dx
+                m[3] += dy * dy
+                m[4] += dx * dx
+                m[5] += dx * dy
+        for k in range(n):
+            if not need_unweighted[k]:
+                continue
+            m = out[k]
+            m[1:] /= m[0]
+            m[3] += 1.0 / 12.0 - m[1] ** 2
+            m[4] += 1.0 / 12.0 - m[2] ** 2
+            m[5] -= m[1] * m[2]
+            m[1:3] += first[k]
     return out
 
 
@@ -425,7 +791,8 @@ def wings(labels, peaks, height, threshold, beta=WING_BETA):
     ones = np.broadcast_to(np.float32(1), labels.shape)
     area, cy, cx, yy, xx, xy = _moments(labels, ones, len(peaks)).T
     det = np.maximum(yy * xx - xy ** 2, 1e-3)
-    slope = np.maximum(height / threshold, 1.0) ** (1 / beta) - 1
+    ratio = np.where(threshold > 0, height / np.where(threshold > 0, threshold, 1.0), 1.0)
+    slope = np.maximum(ratio, 1.0) ** (1 / beta) - 1
     # Out to where the wing is a hundredth of the threshold.
     reach = np.sqrt(area / np.pi) * 100 ** (0.5 / beta) * np.sqrt(xx + yy) / det ** 0.25
     tree = cKDTree(peaks)
@@ -448,7 +815,7 @@ RING = 7, 11
 
 
 @njit(cache=True)
-def _under(filt, labels, peaks, host):
+def _under(filt, labels, peaks, host, noise=None):
     """Light that each object connected to a brighter one stands on, 0 for the
     others.
 
@@ -469,12 +836,23 @@ def _under(filt, labels, peaks, host):
         for y in range(max(y0 - RING[1], 0), min(y0 + RING[1] + 1, ny)):
             for x in range(max(x0 - RING[1], 0), min(x0 + RING[1] + 1, nx)):
                 if RING[0] ** 2 <= (y - y0) ** 2 + (x - x0) ** 2 <= RING[1] ** 2:
+                    if not np.isfinite(filt[y, x]):
+                        continue
+                    if noise is not None and not (0.0 < noise[y, x] < np.inf):
+                        continue
                     ring[n] = filt[y, x]
                     n += 1
-        most[k] = np.median(ring[:n])
-        level[k] = np.percentile(ring[:n], 25)
+        if n > 0:
+            most[k] = np.median(ring[:n])
+            level[k] = np.percentile(ring[:n], 25)
         y, x = 2 * peaks[host[k]] - peaks[k]
-        if 0 <= y < ny and 0 <= x < nx and labels[y, x] > 0:
+        if (
+            0 <= y < ny
+            and 0 <= x < nx
+            and labels[y, x] > 0
+            and np.isfinite(filt[y, x])
+            and (noise is None or 0.0 < noise[y, x] < np.inf)
+        ):
             most[k] = max(most[k], filt[y, x])
     return most, np.maximum(level, 0)
 
@@ -507,16 +885,20 @@ def detect(filt, noise, nsigma, **rule):
     level : numpy.ndarray
         Light each object stands on; 0 if no brighter one is connected to it.
     """
-    labels, peaks, host = segment(filt, noise, nsigma, **rule)
+    noise_clean = np.where(np.isfinite(noise) & (noise > 0), noise, 0).astype(
+        np.float32
+    )
+    labels, peaks, host = segment(filt, noise_clean, nsigma, **rule)
     at = tuple(peaks.T)
-    height, threshold = filt[at].astype(float), nsigma * noise[at].astype(float)
-    most, level = _under(filt, labels, peaks, host)
+    height = filt[at].astype(float)
+    threshold = nsigma * noise_clean[at].astype(float)
+    most, level = _under(filt, labels, peaks, host, noise_clean)
     light = np.maximum(wings(labels, peaks, height, threshold), most)
     keep = height - light > threshold
     number = np.zeros(len(peaks) + 1, labels.dtype)
     number[1:][keep] = np.arange(1, keep.sum() + 1)
     labels = number[labels]
-    _trim(labels, filt, noise * np.float32(nsigma), level[keep])
+    _trim(labels, filt, noise_clean * np.float32(nsigma), level[keep])
     return labels, peaks[keep], level[keep]
 
 
@@ -549,12 +931,12 @@ def _light(image, level, var, labels, own, y, x, cy, cx):
     """
     ny, nx = image.shape
     lab = labels[y, x]
-    if (lab == 0 or lab == own) and var[y, x] < np.inf:
+    if (lab == 0 or lab == own) and var[y, x] < np.inf and np.isfinite(image[y, x]):
         return image[y, x] - level, var[y, x], True
     y, x = int(np.floor(2 * cy - y + 0.5)), int(np.floor(2 * cx - x + 0.5))
     if 0 <= y < ny and 0 <= x < nx:
         lab = labels[y, x]
-        if (lab == 0 or lab == own) and var[y, x] < np.inf:
+        if (lab == 0 or lab == own) and var[y, x] < np.inf and np.isfinite(image[y, x]):
             return image[y, x] - level, var[y, x], False
     return 0.0, 0.0, False
 
@@ -563,10 +945,23 @@ def _light(image, level, var, labels, own, y, x, cy, cx):
 def _box(cy, cx, ry, rx, shape):
     """Rows and columns within ``(ry, rx)`` of a centre, and whether the
     image's edge cuts them."""
-    y0, y1 = int(np.floor(cy - ry + 0.5)), int(np.floor(cy + ry + 0.5)) + 1
-    x0, x1 = int(np.floor(cx - rx + 0.5)), int(np.floor(cx + rx + 0.5)) + 1
-    cut = y0 < 0 or x0 < 0 or y1 > shape[0] or x1 > shape[1]
-    return max(y0, 0), min(y1, shape[0]), max(x0, 0), min(x1, shape[1]), cut
+    ny, nx = shape
+    if not (
+        np.isfinite(cy) and np.isfinite(cx) and np.isfinite(ry) and np.isfinite(rx)
+    ):
+        return 0, 0, 0, 0, True
+    fy0, fy1 = np.floor(cy - ry + 0.5), np.floor(cy + ry + 0.5) + 1.0
+    fx0, fx1 = np.floor(cx - rx + 0.5), np.floor(cx + rx + 0.5) + 1.0
+    cut = fy0 < 0.0 or fx0 < 0.0 or fy1 > ny or fx1 > nx
+    if fy1 <= 0.0 or fy0 >= ny or fx1 <= 0.0 or fx0 >= nx:
+        return 0, 0, 0, 0, True
+    return (
+        int(max(fy0, 0.0)),
+        int(min(fy1, float(ny))),
+        int(max(fx0, 0.0)),
+        int(min(fx1, float(nx))),
+        cut,
+    )
 
 
 @njit(cache=True)
@@ -624,6 +1019,8 @@ def _kron(image, level, var, labels, own, cy, cx, cyy, cxx, cxy, gain):
 @njit(cache=True)
 def _half_light(image, level, var, labels, own, cy, cx, flux, limit):
     """Radius of the circle that holds half of ``flux``, out to ``limit``."""
+    if flux <= 0 or limit <= 0:
+        return 0.0
     step = limit / GROWTH_STEPS
     growth = np.zeros(GROWTH_STEPS)
     y0, y1, x0, x1, _ = _box(cy, cx, limit + 1, limit + 1, image.shape)
@@ -641,8 +1038,6 @@ def _half_light(image, level, var, labels, own, cy, cx, flux, limit):
                     ring = int(np.sqrt(fy * fy + fx * fx) / step)
                     if ring < GROWTH_STEPS:
                         growth[ring] += value
-    if flux <= 0:
-        return 0.0
     inside = 0.0
     for i in range(GROWTH_STEPS):
         if inside + growth[i] >= 0.5 * flux:
@@ -690,7 +1085,7 @@ def _windowed(image, level, var, labels, own, cy, cx, sigma, gain):
             break
     if flux > 0:
         yy, xx, xy = yy / flux - sy * sy, xx / flux - sx * sx, xy / flux - sx * sy
-    return y, x, yy, xx, xy, flux, np.sqrt(noise), cut
+    return y, x, yy, xx, xy, flux, np.sqrt(max(noise, 0.0)), cut
 
 
 @njit(cache=True)
@@ -711,9 +1106,12 @@ def _fwhm(image, level, var, labels, own, box, cy, cx, bottom, top, widest):
     det = s * sxx - sx * sx
     if det <= 0:
         return 0.0
-    slope = max(-(s * sxy - sx * sy) / det, 1 / (13 * widest))
-    fwhm = 2 * np.sqrt(np.log(2) / slope)
-    return fwhm - 1 / (4 * fwhm)
+    min_slope = 1.0 / (13.0 * widest) if widest > 0.0 else 0.0
+    slope = max(-(s * sxy - sx * sy) / det, min_slope)
+    if slope <= 0.0:
+        return 0.0
+    fwhm = 2.0 * np.sqrt(np.log(2.0) / slope)
+    return max(fwhm - 1.0 / (4.0 * fwhm), 0.0)
 
 
 @njit(cache=True)
@@ -748,17 +1146,20 @@ def _measure(image, var, labels, levels, moments, box, touches, gain, saturation
     flags = np.zeros((n, 2), np.int32)
     ny, nx = image.shape
     for k in prange(n):
+        b = box[k]
+        if b[1] < b[0]:
+            continue
         own = k + 1
         _, cy, cx, yy, xx, xy = moments[k]
         det = yy * xx - xy * xy
         cyy, cxx, cxy = xx / det, yy / det, -2 * xy / det
         half = np.sqrt(0.25 * (xx - yy) ** 2 + xy * xy)
         a2, b2 = 0.5 * (xx + yy) + half, 0.5 * (xx + yy) - half
-        b, level = box[k], levels[k]
+        level = levels[k]
         peak = -np.inf
         for y in range(b[0], b[1] + 1):
             for x in range(b[2], b[3] + 1):
-                if labels[y, x] == own and var[y, x] < np.inf:
+                if labels[y, x] == own and var[y, x] < np.inf and np.isfinite(image[y, x]):
                     peak = max(peak, image[y, x])
         flag = MERGED if touches[k] else 0
         if peak >= saturation:
@@ -794,7 +1195,7 @@ def _measure(image, var, labels, levels, moments, box, touches, gain, saturation
         out[k, 5] = w[5]
         out[k, 6] = w[6]
         out[k, 7] = flux
-        out[k, 8] = np.sqrt(noise)
+        out[k, 8] = np.sqrt(max(noise, 0.0))
         out[k, 9] = radius
         out[k, 10] = _fwhm(
             image, level, var, labels, own, b, cy, cx, max(peak - level, 0) / 5,
